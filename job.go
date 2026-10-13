@@ -1,5 +1,17 @@
 // Package conveyor implements a Postgres-backed background job queue.
-// Handlers must tolerate repeated execution and honor context cancellation.
+//
+// Use Migrate to install the embedded schema, Register to associate an Args kind
+// with a typed handler, and NewClient to configure queue concurrency. EnqueueTx
+// atomically commits a job with application writes in a caller-owned pgx.Tx.
+// Client.Run claims jobs with SKIP LOCKED and renews leases while handlers run.
+// Cancellation drains workers until the configured shutdown timeout.
+//
+// Delivery is at-least-once: handlers must tolerate repeated execution and honor
+// context cancellation. Lease fencing protects queue state, not external effects.
+// Stable idempotency keys or transactional effects are required for business safety.
+// PeriodicJob supports durable cron scheduling; WorkflowStep supports DAGs and
+// optional saga compensation. DashboardHandler and MetricsHandler expose admin
+// views and Prometheus metrics in the caller's HTTP server.
 package conveyor
 
 import (

@@ -1,9 +1,15 @@
 # conveyor
 
-Postgres üzerinde Go background job kuyruğu. Portfolyo projesinin **3. aşaması**:
+Postgres üzerinde Go background job kuyruğu ve workflow motoru:
 tip güvenli worker kaydı, transactional enqueue, bağımsız kuyruklar, öncelik,
 concurrency, retry/discard, graceful shutdown, lease/heartbeat/rescuer,
-zamanlama, unique jobs, iptal, LISTEN/NOTIFY, kalıcı cron ve DAG/saga workflow.
+zamanlama, unique jobs, iptal, LISTEN/NOTIFY, kalıcı cron ve DAG/saga workflow;
+Prometheus metrikleri, gömülü dashboard ve CLI. Jobradar gibi periyodik veri
+toplama ve GoJobist gibi transactional bildirim işleri için tasarlandı.
+
+Bu bir portfolyo kütüphanesidir. Gerçek Postgres testleri, tekrarlanabilir process
+çökme testi ve donanım/metotla birlikte benchmark kayıtları sunar. Teslim garantisi
+at-least-once; dış servis yan etkilerinde exactly-once garantisi vermez.
 
 ## Hızlı başlangıç (Windows + WSL Ubuntu)
 
@@ -26,7 +32,7 @@ wsl -d Ubuntu -- bash /mnt/d/Personal/conveyor/scripts/verify.sh
 ```
 
 Bu komut Postgres'i başlatır, Go 1.27.2 container'ını geçici olarak çalıştırır,
-test sonuçlarını ve iki örneğin doğrulamasını terminale yazar. Go dependency/build cache'leri conveyor'a ait
+test sonuçlarını, üç örneğin ve CLI'ın doğrulamasını terminale yazar. Go dependency/build cache'leri conveyor'a ait
 Docker volume'larında tutulur. Yalnız WSL Linux Docker için host network kullanır.
 
 Örnek üç işi aynı transaction ile ekler: biri ilk denemede tamamlanır, biri
@@ -90,9 +96,17 @@ transaction advisory lock ile eşzamanlı çağrıları güvenli hale getirir.
 ```mermaid
 flowchart LR
     App -->|Enqueue / EnqueueTx| PG[(Postgres)]
+    Cron[Kalıcı cron; advisory lock lideri] -->|occurrence + cursor transaction| PG
     PG -->|SKIP LOCKED; atomik claim| Workers[Queue worker goroutine'leri]
     Workers --> Handler[Typed handler]
     Handler -->|sonuç + hata kaydı transaction'ı| PG
+    Workers -->|lease heartbeat| PG
+    PG -->|NOTIFY + polling fallback| Workers
+    Maintenance[Rescuer + DAG/saga reconciliation] -->|expired lease / sonraki adım| PG
+    Admin[CLI + html/template dashboard] -->|güvenli admin geçişleri| PG
+    Workers --> Metrics[Process sayaçları ve histogram]
+    PG -->|schema geneli durum sayımı| Metrics
+    Metrics --> Prometheus[Prometheus scrape]
 ```
 
 İş alma tek statement içinde `SELECT FOR UPDATE SKIP LOCKED` ve `UPDATE ...
@@ -195,9 +209,18 @@ stateDiagram-v2
     available --> cancelled: Cancel
     retryable --> cancelled: Cancel
     running --> cancelled: Cancel / handler context iptali
+    scheduled --> discarded: Discard
+    available --> discarded: Discard
+    retryable --> discarded: Discard
+    running --> discarded: Discard / lease kaldırılır
+    retryable --> available: manuel Retry; standalone
+    cancelled --> available: manuel Retry; standalone
+    discarded --> available: manuel Retry; standalone
 ```
 
-Terminal durumlar completed, cancelled ve discarded'dır.
+Normal worker akışında terminal durumlar completed, cancelled ve discarded'dır.
+Admin Retry standalone cancelled/discarded işleri yeniden açabilir; workflow
+işleri ve completed işler yeniden açılmaz. Deneme geçmişi korunur.
 
 ## Cron ve lider seçimi
 
@@ -371,6 +394,21 @@ Kaydedilmiş sonuçlar `NOTES.md` içindedir.
 
 ## İlham ve farklar
 
+### Tasarım kararları
+
+| Karar | Neden / alternatif |
+|---|---|
+| Postgres + caller-owned pgx.Tx | Uygulama verisi ve enqueue birlikte commit olur; ayrı Redis kuyruğu bu transaction'a katılamaz |
+| SKIP LOCKED ile kısa claim transaction'ı | Paralel worker'lar kilitli satırı atlar; handler boyunca row lock/transaction tutulmaz |
+| Lease + heartbeat + attempt fencing | Process çökünce iş kurtarılır; lease kaybında eski sonuç reddedilir. Dış yan etki için ayrıca idempotency gerekir |
+| Kalıcı unique key | Completed işin tekrar enqueue edilmesini de önler; yalnız aktif durumlarda unique index yerine kalıcı deduplication seçildi |
+| Cron cursor'ı ve occurrence aynı transaction'da | In-memory takvim yerine crash sonrası replay/catch-up; session advisory lock ile tek scheduler lideri |
+| Row-lock ile DAG, ters sırayla saga | Durable reconciliation ve dependency sırası; paralel telafi yerine sırayla telafi daha basit doğrulanır |
+| html/template + gömülü htmx | Ayrı React build/deployment zinciri gerektirmez; binary dashboard varlıklarını taşır |
+| Prometheus process sayaçları + DB durum gauge'ları | Geçmiş zaman serisini Prometheus tutar; DB kalıcı iş gerçeğini sağlar. Crash aralığında sayaç kaybı olabilir |
+
+### Kaynaklar
+
 Tasarım öncesi incelendi; kaynaklardan kod kopyalanmadı:
 
 - [River transactional enqueue](https://riverqueue.com/docs/transactional-enqueueing)
@@ -380,8 +418,8 @@ Tasarım öncesi incelendi; kaynaklardan kod kopyalanmadı:
 - [Oban job modeli](https://oban.hexdocs.pm/Oban.Job.html): kalıcı durumlar,
   denemeler ve transaction içinde iş ekleme. Conveyor yalnız Go istemcisi sunar.
 - [Que](https://github.com/que-rb/que): Postgres kuyruğu, advisory lock tasarımı.
-  Conveyor iş alma için SKIP LOCKED kullanır; advisory lock yalnız migration'ları
-  seri hale getirir.
+  Conveyor iş alma için SKIP LOCKED kullanır; advisory lock migration'ları
+  seri hale getirir ve cron için tek lider seçer.
 - [Sidekiq best practices](https://github.com/sidekiq/sidekiq/wiki/Best-Practices):
   küçük JSON argümanları ve idempotent handler gereksinimi. Conveyor Redis yerine
   uygulamanın Postgres transaction'ını kullanır.
@@ -396,8 +434,103 @@ Gözlemlenebilirlik tasarımında [Oban telemetry](https://oban.hexdocs.pm/Oban.
 ve [Sidekiq metrics](https://github.com/sidekiq/sidekiq/wiki/Metrics) incelendi.
 Conveyor ölçümleri Prometheus'a sunar; kalıcı zaman serisi veya APM paneli tutmaz.
 
-Benchmark ve CI Aşama 5 kapsamındadır. Henüz ölçülmemiş throughput veya
-production güvenilirliği iddiası yoktur.
+Ölçümler yerel geliştirme ortamındadır; production kapasitesi/güvenilirliği
+veya River/Oban/Que/Sidekiq ile performans eşitliği iddiası yoktur.
+
+## CI ve Godoc
+
+[GitHub Actions workflow](.github/workflows/ci.yml) push, pull_request ve manuel
+tetiklemede Ubuntu + Postgres 18 service container kullanır. Go sürümü go.mod
+toolchain'inden seçilir; `scripts/test.sh` vet ve race testlerini çalıştırır.
+JSON sonuçları `scripts/check-tests` ile doğrulanır: tek bir skip bile hata,
+sıfır Postgres testi de hata sayılır. Yerel `go test ./...` DATABASE_URL yokken
+entegrasyonları açıklayıcı mesajla atlayabilir; CI/verify script'i buna izin vermez.
+Basic, order, monitor -check ve CLI da CI adımları arasındadır. Tam benchmark ve
+100.000-job çökme testi CI'da her push'ta çalıştırılmaz; ayrı tekrarlanabilir
+ölçüm komutlarıdır.
+
+Workflow ve ortak test script'i yerelde doğrulandı; GitHub-hosted koşu kanıtı
+repo push edilip Actions çalışana kadar yoktur.
+
+`example_test.go` Godoc için Register, Sequence, DependencyOutput,
+transactional enqueue ve client kurulumu örneklerini içerir. İlk üç örnek
+Output kontrolüyle go test tarafından çalıştırılır; DB gerektiren son iki örnek
+derlenir, otomatik yürütülmez. Gerçek transaction/worker davranışı Postgres
+entegrasyon testleri ve çalıştırılabilir examples programlarıyla doğrulanır.
+
+```powershell
+go doc conveyor
+go doc conveyor.Client.EnqueueTx
+go test -run '^Example' ./...
+```
+
+## Çökme testi sonucu
+
+2026-10-13 tarihli 100.000-job kayıtlı koşu:
+
+| İşler | Idempotent yan etkiler | Kayıp | Tekrar denenmiş işler | Yeniden yan etki denemesi | Lease expiry | Süre |
+|---:|---:|---:|---:|---:|---:|---:|
+| 100.000 | 100.000 | 0 | 240 | 28 | 240 | 46,307 sn |
+
+4 process × 16 handler, 20 rastgele kill/restart, seed=42. Lease=2 sn,
+heartbeat=400 ms, rescue=100 ms, max_attempts=1000. DB yan etki commit'inden
+sonra queue finish öncesi 5 ms crash penceresi bırakıldı. Unique job ID anahtarı
+28 işte tekrarlanan yan etki denemesini tek kalıcı business kaydına indirdi.
+Bu kontrol kuyrukta veri kaybı ve idempotent DB sonucu içindir; dış servis
+exactly-once veya throughput kanıtı değildir. Sonuç Aşama 3 doğrulamasından
+alınmıştır; ham oturum kaydı ve tekrar çalıştırma komutu [NOTES.md](NOTES.md)'dedir.
+
+## Benchmark sonucu
+
+2026-10-13, Intel Core i5-13500H; Windows üzerinde WSL2 Ubuntu ve Docker
+29.8.1. WSL/container 16 logical CPU ve yaklaşık 9,7 GiB RAM görüyor;
+GOMAXPROCS=16. Go 1.27.2 linux/amd64; Postgres 18.6, shared_buffers=128 MB,
+max_connections=100. fsync, synchronous_commit ve full_page_writes **on**.
+Postgres verisi Docker named volume ile WSL sanal diskinde; overlayfs Docker
+storage driver'ıdır. Fiziksel disk gecikmesi bu ölçümde ayrı karakterize edilmedi.
+Makine başka geliştirme process'leriyle paylaşılıyor.
+
+Her worker sayısı için üç bağımsız koşu, koşu başına 200 warmup + 5.000 ölçüm
+işi, tek process ve N+4 pool bağlantısı (+2 dedicated LISTEN/scheduler bağlantısı).
+Typed no-op handler; metrics/race kapalı, normal kalıcı completion yazımı ve
+dayanıklılık döngüleri açık. Yükleme/migration/ısınma ölçüm dışında. Hazır backlog
+tek transaction ile yayınlanır; tüm ölçümler Postgres timestamp'lerini kullanır.
+
+| Worker | İş/sn medyan (min–max) | Bekleme p50 / p99 (ms) | Tamamlanma p50 / p99 (ms) | Claim → completion p50 / p99 (ms) |
+|---:|---:|---:|---:|---:|
+| 1 | 136 (135–143) | 18.595 / 36.510 | 18.598 / 36.513 | 3,24 / 6,76 |
+| 4 | 400 (335–405) | 6.196 / 12.382 | 6.200 / 12.386 | 4,84 / 8,67 |
+| 16 | 1.086 (1.054–1.164) | 2.309 / 4.545 | 2.316 / 4.552 | 7,49 / 11,65 |
+| 64 | 2.880 (2.110–2.943) | 906 / 1.705 | 917 / 1.718 | 8,82 / 18,90 |
+
+Tabloda throughput ve her percentile sütunu üç koşunun **medyanıdır**;
+percentile'lar tek bir birleşik örneklemden hesaplanmadı. Bekleme, backlog
+yayınından claim'e; tamamlanma, yayından persisted finished_at'e kadardır.
+Bu yüzden 1-worker p99 backlog'un neredeyse tüm boşalma süresini içerir;
+boş kuyrukta tek iş gecikmesi değildir. Claim → completion JSON decode ve
+handler/queue completion sürecini kapsar, salt handler CPU süresi değildir.
+finished_at completion transaction başlangıcında yazılır; son commit
+acknowledgement süresi ölçüme eklenmez. Throughput iş sayısı / son finished_at
+ile backlog yayın zamanı arasındaki süredir; polling bitiş beklemesi eklenmez.
+
+64 worker daha yüksek throughput sağladı fakat üçüncü koşu 2.110 iş/sn'ye düştü.
+Bu değişkenlik paylaşımlı ortamda tek sayıdan kapasite garantisi çıkarılamayacağını
+gösterir. Sürekli producer yükü, Enqueue hızı, dış servisler ve çok process'li
+dağıtım bu ölçümün kapsamına girmez; başka kuyrukların farklı donanım/metotla
+verdiği rakamlarla doğrudan kıyas yapılmamalıdır.
+
+[Ham 12 koşu ve ortam raporu](benchmarks/2026-10-13.json),
+[tam ölçüm yöntemi](benchmarks/README.md) ve kaynak `examples/benchmark`.
+Bütün 60.000 ölçüm işi completed/attempt=1, sıralı payload'lar eksiksiz ve
+hata geçmişi boş olarak doğrulandı; başarılı schema'lar temizlendi.
+
+```powershell
+wsl -d Ubuntu -- bash /mnt/d/Personal/conveyor/scripts/benchmark.sh -jobs 5000 -workers 1,4,16,64 -repeats 3 -warmup 200 -hardware 'Kendi donanim ve disk bilgilerinizi yazin' -output benchmarks/local.json
+```
+
+Docker olmadan DATABASE_URL ayarlayıp `go run ./examples/benchmark` ile de
+çalıştırılabilir. Yerel tekrar kayıtlarını paylaşmadan önce donanım notlarını
+doldurun; rapor bağlantı URL'sini/parolasını kaydetmez.
 
 ## Dashboard, metrikler ve CLI
 

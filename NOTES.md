@@ -2,7 +2,104 @@
 
 ## Durum — 2026-10-13
 
-**Aşama 1, 2, 3 ve 4 tamamlandı.** Sırada Aşama 5 (benchmark, CI, Godoc ve portfolyo parlatma) var.
+**Aşama 1–5 tamamlandı.** Kütüphane, dashboard/CLI, ölçüm komutları ve CI
+konfigürasyonu yerelde doğrulandı. GitHub-hosted CI koşusu henüz yok; push yapılmadı.
+
+### Aşama 5 — tamamlananlar ve kararlar
+
+- `examples/benchmark`: tek process, 1/4/16/64 worker goroutine ile warmed
+  backlog drain. Her trial ayrı schema; pool N+4, ayrıca LISTEN/scheduler 2
+  bağlantı. COPY hazırlık, 200 warmup, 5.000 measured job, üç tekrar.
+- Measured işler scheduled yüklenip tek tx ile available yapılır. Tx öncesindeki
+  DB clock_timestamp release başlangıcıdır. Host/DB saat farkından kaçınmak için
+  release/start/finish hep Postgres saatidir. Migration/load/warmup ölçüm dışında;
+  publish UPDATE/commit, polling sorguları ve normal queue dayanıklılığı dahil.
+- Throughput jobs/(max finished_at-release). Bekleme started_at-release;
+  completion finished_at-release; service finished_at-started_at. Nearest-rank
+  p50/p99. finished_at completion transaction başlangıcı olduğu için final commit
+  ack süresi ölçülmez; polling bitiş gecikmesi de süreye eklenmez.
+- No-op typed handler (decode/context kontrolü), metrics/race kapalı; lease,
+  heartbeat, listener, rescuer, cron/workflow maintenance normal ayarlarıyla açık.
+  Completed/attempt=1, payload 0..N-1 eksiksiz ve boş error geçmişi zorunlu.
+  Başarılı schema temizlenir; başarısız schema inceleme için korunur.
+- `scripts/benchmark.sh`: WSL/Docker tekrar komutu; `benchmarks/README.md`
+  metot, `benchmarks/2026-10-13.json` ham 12 trial + runtime/CPU/DB metadata.
+  Trial-major sıralama, tek sayı yerine median/min-max; percentile'lar trial
+  bazında hesaplanır, tablo her percentile sütununun trial medyanıdır.
+- `.github/workflows/ci.yml`: Ubuntu, Postgres 18 service, Go toolchain go.mod,
+  actions checkout/setup-go v7, contents:read, 15 dk limit. Push/PR/manual trigger.
+- `scripts/test.sh`: DATABASE_URL zorunlu, vet + race JSON; `scripts/check-tests`
+  test skip/failure ve sıfır Postgres pass durumlarını reddeder. Go'nun [no test
+  files] package skip olayları gerçek test skip'inden ayrılır. Aynı script hem
+  CI hem WSL verify tarafından kullanılır. Basic/order/monitor/CLI CI'a eklendi.
+- `example_test.go`: Register, Sequence, DependencyOutput çalıştırılan Output
+  örnekleri; EnqueueTx ve NewClient DB örnekleri yalnız derlenir (Output yok).
+  Package Godoc genişletildi. Gerçek DB davranışı entegrasyonlarla test edilir.
+- README eski aşama başlığı kaldırıldı; mimari diagram cron/lease/DAG/admin/
+  metrikler ile genişletildi. State diagram admin retry/discard geçişlerini
+  içeriyor. Tasarım alternatifleri, crash sonuç tablosu, ölçüm tablosu, CI,
+  Godoc ve production sınırları eklendi. Module path `conveyor` korunmuştur.
+
+### Aşama 5 — benchmark kanıtı (2026-10-13)
+
+Intel i5-13500H, Windows + WSL2 Ubuntu (kernel 5.15.153.1), Docker 29.8.1;
+16 görünür logical CPU, GOMAXPROCS=16, 9,7 GiB görünür RAM. Go 1.27.2
+linux/amd64, Postgres 18.6, shared_buffers=128MB, max_connections=100.
+fsync/synchronous_commit/full_page_writes=on. Named volume WSL sanal diskinde;
+Docker storage driver overlayfs. Fiziksel disk gecikmesi ayrıca ölçülmedi.
+Paylaşılan geliştirme makinesi; sonuç production veya diğer kuyruk kıyası değildir.
+
+| Worker | İş/sn medyan (min–max) | Completion p50/p99 ms | Claim→completion p50/p99 ms |
+|---:|---:|---:|---:|
+| 1 | 135,9 (134,6–143,2) | 18597,7 / 36512,9 | 3,24 / 6,76 |
+| 4 | 400,0 (334,9–405,3) | 6200,1 / 12385,9 | 4,84 / 8,67 |
+| 16 | 1086,0 (1054,5–1163,7) | 2316,2 / 4551,8 | 7,49 / 11,65 |
+| 64 | 2880,4 (2110,4–2942,6) | 917,1 / 1718,5 | 8,82 / 18,90 |
+
+12 trial, toplam 60.000 measured + 2.400 warmup job başarıyla işlendi.
+64 worker üçüncü trial'da daha yavaştı; değişkenlik özellikle raporlandı.
+Completion latency hazır backlog yayınından itibaren ölçülür; idle wakeup değildir.
+
+```powershell
+wsl -d Ubuntu -- bash /mnt/d/Personal/conveyor/scripts/benchmark.sh -jobs 5000 -workers 1,4,16,64 -repeats 3 -warmup 200 -hardware 'Kendi donanim ve disk bilgilerinizi yazin' -output benchmarks/local.json
+```
+
+### Aşama 5 — son doğrulama (2026-10-13)
+
+- `scripts/verify.sh`: **go vet başarılı; race ile 47 test/örnek PASS,
+  34 gerçek Postgres testi, sıfır test skip**. 10 unit + 3 executable Godoc örneği.
+- Ek `go test -race -count=3 -json ./...`: **135 PASS**, 102 Postgres PASS,
+  sıfır test skip; `ok conveyor 38.015s`. Go, examples'i count kez tekrar etmez;
+  44 normal test × 3 + 3 Godoc örneği = 135. Ayrıntı yerel ignored dosyada:
+  `.tools/stage5-repeat.json`.
+- Benchmark quantile/arg validation ve küçük gerçek Postgres trial testi;
+  CI checker gerçek skip, fail, invalid JSON, missing PG ve no-test package
+  ayrımını doğrulayan unit test eklendi.
+- Basic jobs 72 completed/1, 73 completed/2, 74 discarded/3.
+  Order workflow 9 completed, 10 compensated; business flags doğrulandı.
+  Monitor HTTP check PASS (2 completed, 1 discarded, 1 retry); CLI migrate/stats PASS.
+- Actionlint v1.7.12 CI dosyasını hatasız doğruladı (shellcheck entegrasyonu kapalı).
+  bash -n test/verify/benchmark scriptleri ve git diff --check başarılı.
+- İlk final race koşusunda conveyor paketi FAIL verdi; çıktı truncation nedeniyle
+  tekil hata ayrıntısı korunmadı. Son ortak verify ve üç tekrar başarılı; ilk
+  başarısızlığın kök nedeni kesinleştirilmedi. Tekrar olursa tam JSON log korunup
+  incelenmeli; bu bulgu gizlenmedi, mevcut testlerin süreleri gevşetilmedi.
+- İlk CI checker, Go'nun no-test-files paketlerini test skip'i sanıyordu;
+  ayrım düzeltildi ve test edildi. Bu son doğrulamanın öncesindeki harness hatasıdır.
+
+### Kalan yayın adımları / bilinen sınırlar
+
+- GitHub CI tanımı ve ortak yerel komut doğrulandı; uzak Actions koşusu ancak
+  kullanıcı push isterse yapılacak. Git remote/public module path ve proje lisansı
+  kullanıcıyla yayın öncesi belirlenmeli; bu aşamada bunlar uydurulmadı.
+- Benchmark hazır backlog/no-op/single-process sınırında; enqueue hızı, steady
+  producer, idle wakeup ve dış servis yükü başka ölçümler gerektirir.
+- Crash sonuçları Aşama 3 kayıtlarından README'ye alındı; bu aşamada 100.000-job
+  crash testi tekrar koşulmadı. Queue runtime değişmedi; package yorumları değişti.
+- Aşama 4 sınırları sürüyor: auth uygulama/proxy'de; workflow manual restart yok;
+  metrikler atomik DB olay ledger'ı değil; queue gauge büyük geçmişte tam tarama.
+- Sonraki çalışmalar isteğe bağlı: Jobradar/GoJobist entegrasyonu ve gerçek iş
+  yüküyle ölçüm; yayın hazırlığı ve ilk GitHub Actions kanıtı.
 
 ### Aşama 4 — tamamlananlar ve kararlar
 
@@ -73,7 +170,7 @@ wsl -d Ubuntu -- bash /mnt/d/Personal/conveyor/scripts/verify.sh
 İlk iki komut aynı portu kullandığından ayrı ayrı çalıştırılır. Monitor worker
 da başlatır; CLI serve mevcut kuyruğu incelemek içindir.
 
-### Sonraki oturum — Aşama 5
+### Aşama 4 sonundaki plan (Aşama 5 maddeleri artık tamamlandı)
 
 1. Throughput ve p50/p99 benchmark; worker sayıları, ölçüm yöntemi/hardware.
 2. GitHub Actions Postgres service ile vet/race (skip olmadan).
