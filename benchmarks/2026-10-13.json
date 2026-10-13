@@ -1,0 +1,261 @@
+{
+  "recorded_at": "2026-10-13T16:53:14.020818334Z",
+  "go_version": "go1.27.2",
+  "platform": "linux/amd64",
+  "visible_logical_cpus": 16,
+  "gomaxprocs": 16,
+  "cpu": "13th Gen Intel(R) Core(TM) i5-13500H",
+  "visible_memory": "10187096 kB",
+  "hardware_notes": "Intel i5-13500H; Windows host, WSL2 Ubuntu; Docker overlayfs; Postgres named volume on WSL virtual disk; shared development machine",
+  "postgres_version": "PostgreSQL 18.6 (Debian 18.6-1.pgdg13+2) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
+  "postgres_settings": {
+    "fsync": "on",
+    "full_page_writes": "on",
+    "max_connections": "100",
+    "shared_buffers": "128MB",
+    "synchronous_commit": "on"
+  },
+  "warmup_jobs_per_trial": 200,
+  "results": [
+    {
+      "workers": 1,
+      "trial": 1,
+      "pool_max_connections": 5,
+      "jobs": 5000,
+      "drain_ms": 34906.241,
+      "jobs_per_second": 143.2408605670258,
+      "release_to_claim": {
+        "p50_ms": 18161.963,
+        "p99_ms": 34482.509
+      },
+      "release_to_completion": {
+        "p50_ms": 18164.406,
+        "p99_ms": 34486.107
+      },
+      "claim_to_completion": {
+        "p50_ms": 3.192,
+        "p99_ms": 5.589
+      }
+    },
+    {
+      "workers": 4,
+      "trial": 1,
+      "pool_max_connections": 8,
+      "jobs": 5000,
+      "drain_ms": 14929.696,
+      "jobs_per_second": 334.9030013739061,
+      "release_to_claim": {
+        "p50_ms": 7498.106,
+        "p99_ms": 14809.729
+      },
+      "release_to_completion": {
+        "p50_ms": 7504.919,
+        "p99_ms": 14817.969
+      },
+      "claim_to_completion": {
+        "p50_ms": 5.567,
+        "p99_ms": 14.005
+      }
+    },
+    {
+      "workers": 16,
+      "trial": 1,
+      "pool_max_connections": 20,
+      "jobs": 5000,
+      "drain_ms": 4296.517,
+      "jobs_per_second": 1163.7333216649672,
+      "release_to_claim": {
+        "p50_ms": 2208.525,
+        "p99_ms": 4247.873
+      },
+      "release_to_completion": {
+        "p50_ms": 2213.419,
+        "p99_ms": 4255.056
+      },
+      "claim_to_completion": {
+        "p50_ms": 6.98,
+        "p99_ms": 10.011
+      }
+    },
+    {
+      "workers": 64,
+      "trial": 1,
+      "pool_max_connections": 68,
+      "jobs": 5000,
+      "drain_ms": 1699.201,
+      "jobs_per_second": 2942.5594735407994,
+      "release_to_claim": {
+        "p50_ms": 867.404,
+        "p99_ms": 1669.89
+      },
+      "release_to_completion": {
+        "p50_ms": 873.923,
+        "p99_ms": 1679.522
+      },
+      "claim_to_completion": {
+        "p50_ms": 8.819,
+        "p99_ms": 18.902
+      }
+    },
+    {
+      "workers": 1,
+      "trial": 2,
+      "pool_max_connections": 5,
+      "jobs": 5000,
+      "drain_ms": 36803.601,
+      "jobs_per_second": 135.85627123824105,
+      "release_to_claim": {
+        "p50_ms": 18595.164,
+        "p99_ms": 36510.184
+      },
+      "release_to_completion": {
+        "p50_ms": 18597.7,
+        "p99_ms": 36512.851
+      },
+      "claim_to_completion": {
+        "p50_ms": 3.296,
+        "p99_ms": 6.758
+      }
+    },
+    {
+      "workers": 4,
+      "trial": 2,
+      "pool_max_connections": 8,
+      "jobs": 5000,
+      "drain_ms": 12500.687,
+      "jobs_per_second": 399.97801720817426,
+      "release_to_claim": {
+        "p50_ms": 6124.252,
+        "p99_ms": 12381.622
+      },
+      "release_to_completion": {
+        "p50_ms": 6128.137,
+        "p99_ms": 12385.852
+      },
+      "claim_to_completion": {
+        "p50_ms": 4.843,
+        "p99_ms": 8.666
+      }
+    },
+    {
+      "workers": 16,
+      "trial": 2,
+      "pool_max_connections": 20,
+      "jobs": 5000,
+      "drain_ms": 4604.064,
+      "jobs_per_second": 1085.9970669391216,
+      "release_to_claim": {
+        "p50_ms": 2315.255,
+        "p99_ms": 4544.972
+      },
+      "release_to_completion": {
+        "p50_ms": 2323.952,
+        "p99_ms": 4551.802
+      },
+      "claim_to_completion": {
+        "p50_ms": 7.485,
+        "p99_ms": 11.648
+      }
+    },
+    {
+      "workers": 64,
+      "trial": 2,
+      "pool_max_connections": 68,
+      "jobs": 5000,
+      "drain_ms": 1735.8899999999999,
+      "jobs_per_second": 2880.366843521191,
+      "release_to_claim": {
+        "p50_ms": 905.668,
+        "p99_ms": 1705.362
+      },
+      "release_to_completion": {
+        "p50_ms": 917.13,
+        "p99_ms": 1718.461
+      },
+      "claim_to_completion": {
+        "p50_ms": 8.761,
+        "p99_ms": 17.064
+      }
+    },
+    {
+      "workers": 1,
+      "trial": 3,
+      "pool_max_connections": 5,
+      "jobs": 5000,
+      "drain_ms": 37137.231999999996,
+      "jobs_per_second": 134.63577468563085,
+      "release_to_claim": {
+        "p50_ms": 20185.684,
+        "p99_ms": 36801.358
+      },
+      "release_to_completion": {
+        "p50_ms": 20188.475,
+        "p99_ms": 36805.157
+      },
+      "claim_to_completion": {
+        "p50_ms": 3.238,
+        "p99_ms": 7.787
+      }
+    },
+    {
+      "workers": 4,
+      "trial": 3,
+      "pool_max_connections": 8,
+      "jobs": 5000,
+      "drain_ms": 12337.337,
+      "jobs_per_second": 405.27384475272095,
+      "release_to_claim": {
+        "p50_ms": 6195.995,
+        "p99_ms": 12228.294
+      },
+      "release_to_completion": {
+        "p50_ms": 6200.11,
+        "p99_ms": 12234.118
+      },
+      "claim_to_completion": {
+        "p50_ms": 4.777,
+        "p99_ms": 8.232
+      }
+    },
+    {
+      "workers": 16,
+      "trial": 3,
+      "pool_max_connections": 20,
+      "jobs": 5000,
+      "drain_ms": 4741.589,
+      "jobs_per_second": 1054.498818855873,
+      "release_to_claim": {
+        "p50_ms": 2309.355,
+        "p99_ms": 4686.961
+      },
+      "release_to_completion": {
+        "p50_ms": 2316.151,
+        "p99_ms": 4696.112
+      },
+      "claim_to_completion": {
+        "p50_ms": 7.511,
+        "p99_ms": 12.364
+      }
+    },
+    {
+      "workers": 64,
+      "trial": 3,
+      "pool_max_connections": 68,
+      "jobs": 5000,
+      "drain_ms": 2369.1749999999997,
+      "jobs_per_second": 2110.4392879377842,
+      "release_to_claim": {
+        "p50_ms": 1147.449,
+        "p99_ms": 2322.43
+      },
+      "release_to_completion": {
+        "p50_ms": 1158.536,
+        "p99_ms": 2337.586
+      },
+      "claim_to_completion": {
+        "p50_ms": 12.615,
+        "p99_ms": 94.615
+      }
+    }
+  ]
+}
