@@ -2,7 +2,87 @@
 
 ## Durum — 2026-10-13
 
-**Aşama 1, 2 ve 3 tamamlandı.** Sırada Aşama 4 (metrikler, dashboard, CLI) var.
+**Aşama 1, 2, 3 ve 4 tamamlandı.** Sırada Aşama 5 (benchmark, CI, Godoc ve portfolyo parlatma) var.
+
+### Aşama 4 — tamamlananlar ve kararlar
+
+- `admin.go`: Stats, ListJobs (queue/state filtreleri, descending ID cursor,
+  varsayılan 50/max 100), JobErrors, Retry ve Discard. Dashboard ve CLI aynı API.
+- Retry yalnız standalone retryable/discarded/cancelled işleri available yapar;
+  attempt/error geçmişini sıfırlamak yerine korur. Limit dolmuşsa bir ek deneme
+  verir. Running/completed ve workflow/compensation işleri yeniden açılamaz;
+  saga tüketilmiş sonucu tekrar açmak tutarlılığı bozardı.
+- Discard pending/running işi terminal yapar, lease'i kaldırır. Eski heartbeat
+  ve finish reddedilir; workflow reconciliation hata/telafi yolunu sürdürür.
+  Terminal discard geçiş hatasıdır; mevcut Cancel idempotent semantiğini korur.
+  Row lock'lar admin/worker yarışlarını serialize eder. Yeni migration gerekmedi.
+- `metrics.go`: Prometheus client_golang v1.25.0, global yerine özel registry.
+  Config.Metrics isteğe bağlı. Histogram handler/input yükleme/lease supervision
+  süresini ölçer; outcome sayacı yalnız commit edilmiş worker sonuçlarını sayar.
+  Retry sayacı attempt>1 claim'lerinde artar (manual/rescue dahil).
+- Queue gauge scrape sırasında Postgres GROUP BY ile schema genelinde sayılır;
+  boş durumlar 0, DB hatasında scrape 500, sorgu timeout 5 sn. Instance gauge'ları
+  toplanmamalı (max veya tek endpoint). Sayaçlar process restart'ta sıfırlanır;
+  DB commit/metric artışı atomik değildir. PromQL örnekleri README'de.
+- `dashboard.go`, `dashboard/`: html/template + yerel gömülü htmx 2.0.8/CSS;
+  CDN gerekmez. Kuyruklar, filtreli/paginated işler, 5 sn yenileme, args/output,
+  timestamps/lease/workflow ve error history; uygun durumlarda retry/cancel/discard.
+  Formlar JS olmadan da çalışır. Template escaping, CSRF token, Go
+  CrossOriginProtection, CSP ve no-store. HTMX-LICENSE kaynakla birlikte eklendi.
+- `server.go`: ServeDashboard, / ve /metrics; HTTP timeout/graceful shutdown.
+  Dashboard özel kök mux/host bekler. Auth uygulama/reverse proxy sorumluluğunda;
+  CLI default listen 127.0.0.1:8080. İnternete açmadan auth/TLS gerekir.
+- `cmd/conveyor`: migrate, stats, job, retry, cancel, discard, serve.
+  DATABASE_URL/search_path, JSON çıktı, geçersiz komut/ID ve DB/geçiş hatasında
+  nonzero exit. Bayraklar komuttan önce. Serve migration/worker başlatmaz;
+  yalnız queue gauge sunar. Worker metrikleri kendi process'inden scrape edilmeli.
+- `examples/monitor`: worker + dashboard + metrikler; 3 email simülasyonu,
+  başarı/retry/discard. -check gerçek HTTP endpoint'lerini doğrular ve çıkar.
+- River retry, Oban telemetry, Que, Sidekiq metrics tasarımları incelendi;
+  kod kopyalanmadı. README ilham farkları, admin semantiği ve sınırlarla genişletildi.
+
+### Aşama 4 — doğrulama kanıtı (2026-10-13)
+
+Agent WSL Ubuntu + Docker üzerinde `scripts/verify.sh` çalıştırdı:
+
+- Go 1.27.2 linux/amd64; `go vet ./...` başarılı.
+- `go test -race -count=1 -v ./...`: **41 PASS**, 33 gerçek Postgres testi,
+  8 unit test; skip yok. `ok conveyor 12.277s`, CLI `1.376s`.
+- Yeni testler: retry limit/history koruma, geçersiz/missing geçişler,
+  running discard sonrası eski finish/heartbeat reddi, workflow retry reddi ve
+  reconciliation, cursor sayfalama, filter validation, HTML escaping,
+  gömülü CSS/htmx, CSRF/cross-origin reddi, 303/409 HTTP aksiyonları,
+  worker outcome/retry/histogram ve boş queue gauge, DB hatasında scrape 500.
+- CLI testleri ayrı schema'da migrate idempotency, job/stats JSON,
+  cancel/retry/discard/retry ve geçersiz argümanları doğruladı.
+- Basic: job=58 completed/1, job=59 completed/2, job=60 discarded/3.
+- Order: workflow=7 completed / paid=true reserved=true shipped=true;
+  workflow=8 compensated / paid=false reserved=false shipped=false.
+- Monitor -check: dashboard, job detail, yerel htmx ve /metrics HTTP 200;
+  **PASS 2 completed, 1 discarded, 1 retry** (jobs 69..71).
+- CLI migrate/stats başarılı; verify script tüm bu kontrolleri içeriyor.
+
+Çalıştırma (DATABASE_URL ayarlı):
+
+```powershell
+go run ./examples/monitor
+go run ./cmd/conveyor -addr 127.0.0.1:8080 serve
+wsl -d Ubuntu -- bash /mnt/d/Personal/conveyor/scripts/verify.sh
+```
+
+İlk iki komut aynı portu kullandığından ayrı ayrı çalıştırılır. Monitor worker
+da başlatır; CLI serve mevcut kuyruğu incelemek içindir.
+
+### Sonraki oturum — Aşama 5
+
+1. Throughput ve p50/p99 benchmark; worker sayıları, ölçüm yöntemi/hardware.
+2. GitHub Actions Postgres service ile vet/race (skip olmadan).
+3. Godoc örnekleri; README mimari/state/ölçüm sonuçlarının son düzeni.
+4. Sınırlar: kalıcı zaman serisi, ayrı successful-attempt ledger'ı ve workflow
+   manual restart yok. Queue gauge büyük geçmişlerde tam tablo tarar; scrape
+   aralığı ölçeğe göre seçilmeli. CSRF auth değildir; varsayılan localhost.
+5. Windows race ortamı için WSL/Docker kullanımı sürüyor. Sandbox süreç hatasında
+   izinli sandbox dışı komutlar kullanıldı; global git safe.directory değiştirilmedi.
 
 ### Aşama 3 — tamamlananlar ve kararlar
 
@@ -87,7 +167,7 @@ wsl -d Ubuntu -- bash /mnt/d/Personal/conveyor/scripts/crashtest.sh -jobs 100000
 - Yükseltmede worker'ları durdurup Migrate çalıştırın; bütün instance'lar aynı
   handler/output sözleşmesini kullanmalı.
 
-### Sonraki oturum — Aşama 4
+### Aşama 3 sonundaki plan (Aşama 4 maddeleri artık tamamlandı)
 
 1. Prometheus: queue depth, handler duration, success/failure, retries.
 2. Go html/template + htmx dashboard: listeler, detaylar, retry/cancel/discard.

@@ -392,5 +392,109 @@ Tasarım öncesi incelendi; kaynaklardan kod kopyalanmadı:
   Next hesaplaması bağımlılığıdır; in-memory runner yerine Conveyor'ın kalıcı
   Postgres scheduler'ı kullanılır.
 
-Benchmark, dashboard, metrikler ve CLI sonraki
-aşamalardadır. Henüz ölçülmemiş throughput veya production güvenilirliği iddiası yoktur.
+Gözlemlenebilirlik tasarımında [Oban telemetry](https://oban.hexdocs.pm/Oban.Telemetry.html)
+ve [Sidekiq metrics](https://github.com/sidekiq/sidekiq/wiki/Metrics) incelendi.
+Conveyor ölçümleri Prometheus'a sunar; kalıcı zaman serisi veya APM paneli tutmaz.
+
+Benchmark ve CI Aşama 5 kapsamındadır. Henüz ölçülmemiş throughput veya
+production güvenilirliği iddiası yoktur.
+
+## Dashboard, metrikler ve CLI
+
+```powershell
+$env:DATABASE_URL = 'postgres://conveyor:conveyor@localhost:55432/conveyor?sslmode=disable'
+go run ./cmd/conveyor migrate
+go run ./cmd/conveyor stats
+go run ./cmd/conveyor job 123
+go run ./cmd/conveyor retry 123
+go run ./cmd/conveyor cancel 123
+go run ./cmd/conveyor discard 123
+go run ./cmd/conveyor -addr 127.0.0.1:8080 serve
+```
+
+`serve` http://127.0.0.1:8080 adresinde dashboard, `/metrics` adresinde
+Prometheus sunar; worker başlatmaz ve migration'ı otomatik uygulamaz.
+Argüman bayrakları komuttan önce yazılır. Çıkışlar JSON'dur (`migrate` hariç);
+geçersiz komut/ID, bulunmayan iş ve reddedilen aksiyon sıfır olmayan exit üretir.
+CLI ve örnekler `DATABASE_URL` bağlantısının search_path'ini kullanır.
+
+Worker + dashboard + metrikler birlikte:
+
+```powershell
+go run ./examples/monitor
+# HTTP üzerinden otomatik doğrulayıp çık:
+go run ./examples/monitor -check
+```
+
+Örnek üç e-posta simülasyonu ekler: başarı, ilk denemede hata ve retry,
+deneme limitinde discard. Dashboard açık kalır; Ctrl+C worker'ları drain eder.
+WSL/Docker üzerinden tüm doğrulama için `scripts/verify.sh` kullanılır.
+
+Dashboard kuyruk/durum filtreleri, ID cursor'ıyla 50 satırlık sayfalar,
+5 saniyelik htmx yenileme ve iş detayında argümanlar, çıktı, zamanlar, lease,
+workflow bağlantısı ve hata geçmişini gösterir. htmx 2.0.8, CSS ve template'ler
+binary içine gömülüdür; CDN erişimi gerekmez. Normal bağlantılar ve formlar
+JavaScript olmadan da çalışır. Deneme sayısı ve başarısız denemelerin hata
+geçmişi kalıcıdır; her başarılı denemenin ayrı ledger'ı tutulmaz.
+
+Yönetim semantiği:
+
+- `Retry`: yalnız standalone `retryable`, `discarded`, `cancelled` işler hemen
+  `available` olur. Attempt ve error geçmişi sıfırlanmaz; limit dolmuşsa
+  max_attempts bir artırılır. Completed/running işler yeniden açılmaz.
+- Workflow forward ve compensation işlerine manuel retry uygulanmaz; saga
+  ilerledikten sonra eski işi açmak çıktı/yan etki tutarlılığını bozar.
+  `compensation_failed` için workflow restart API'si henüz yoktur.
+- Cancel/discard çalışan işin lease'ini kaldırır. Handler sonraki heartbeat'te
+  context iptalini görür; eski sonuç yazımı reddedilir. Zaten yapılmış yan etki
+  geri alınmaz. Workflow reconciliation normal hata/telafi yolunu sürdürür.
+- Discard terminal işleri değiştirmez ve geçiş hatası verir. Cancel mevcut
+  terminal durumu koruyarak idempotent çalışır. Geçişler DB row lock/update ile
+  worker claim, heartbeat, completion ve diğer admin çağrılarıyla serialize olur.
+
+Dashboard localhost kullanımı için tasarlandı. Uygulama içine yerleştirirken
+`client.DashboardHandler()` ve `client.MetricsHandler()` ayrı mux yollarına
+takılabilir; dashboard kök `/` altında özel mux/host bekler. Uygulama veya
+reverse proxy kimlik doğrulamayı sağlamalıdır; internete açılacaksa TLS ve
+yetkilendirme ekleyin. Form token'ı, Go CrossOriginProtection ve template
+escaping aktif; CSRF kimlik doğrulamanın yerini tutmaz. POST hataları 400/403,
+bulunmayan iş 404, geçiş reddi 409, DB hatası 503 döner. Server timeout'ları ve
+graceful HTTP shutdown `ServeDashboard` içinde sağlanır.
+
+### Prometheus
+
+Worker kurulumunda `Config{Metrics: conveyor.NewMetrics()}` kullanın ve aynı
+client'ın `MetricsHandler()` endpoint'ini scrape edin. Registry process'e
+özeldir; global registry'ye kayıt yapılmaz. Bir process içindeki client'lar
+aynı Metrics nesnesini paylaşabilir; bu durumda tek endpoint expose edin.
+
+| Metrik | Anlam |
+|---|---|
+| `conveyor_queue_jobs{queue,state}` | Aynı schema'daki tüm instance'ların kalıcı durum sayıları; boş durumlar 0 |
+| `conveyor_handler_duration_seconds{queue,kind}` | Input yükleme ve lease supervision dahil handler süresi histogramı; persistence hariç |
+| `conveyor_job_outcomes_total{queue,kind,outcome}` | Başarıyla commit edilen worker sonuçları: completed/retryable/discarded |
+| `conveyor_retries_total{queue,kind}` | İlkinden sonraki alınmış denemeler; otomatik, rescue ve manuel retry dahil |
+
+Sayaçlar/histogram process yeniden başlayınca sıfırlanır. DB commit ile
+Prometheus artışı atomik değildir; crash aralığında eksik ölçüm olabilir.
+Lease kaybı ve admin/rescuer kaynaklı terminal geçişler worker outcome olarak
+sayılmaz. Kalıcı gerçek durum için queue gauge ve hata geçmişine bakın.
+Job ID/argüman label yapılmaz; queue/kind isimlerini sınırlı tutun.
+Queue sayımı her scrape'te GROUP BY ile tabloyu tarar; çok büyük geçmişlerde
+scrape aralığını artırın. DB sorgusu 5 saniye ile sınırlı; hata halinde scrape
+500 verir, yanıltıcı sıfır sayılar sunmaz. Gauge schema genelidir: aynı schema
+için bir endpoint seçin veya instance'lar arasında `max` kullanın, `sum` değil.
+CLI `serve` worker çalıştırmadığından yalnız kalıcı queue gauge'larını sunar.
+
+Örnek PromQL:
+
+```promql
+# İş/sn başarı ve hata oranları (her worker process scrape edilmeli)
+sum by (queue) (rate(conveyor_job_outcomes_total{outcome="completed"}[5m]))
+sum by (queue) (rate(conveyor_job_outcomes_total{outcome=~"retryable|discarded"}[5m]))
+sum by (queue) (rate(conveyor_retries_total[5m]))
+# Handler p99
+histogram_quantile(0.99, sum by (le, queue) (rate(conveyor_handler_duration_seconds_bucket[5m])))
+# Bekleyen kuyruk derinliği; scheduled/future retry işleri de dahil
+sum by (queue) (max by (queue, state) (conveyor_queue_jobs{state=~"available|retryable|scheduled"}))
+```
