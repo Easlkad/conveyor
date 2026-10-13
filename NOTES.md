@@ -2,7 +2,99 @@
 
 ## Durum — 2026-10-13
 
-**Aşama 1 ve Aşama 2 tamamlandı.** Sırada Aşama 3 (cron + workflow) var.
+**Aşama 1, 2 ve 3 tamamlandı.** Sırada Aşama 4 (metrikler, dashboard, CLI) var.
+
+### Aşama 3 — tamamlananlar ve kararlar
+
+- `periodic.go`: UpsertPeriodic / RemovePeriodic, kalıcı schedule cursor'ı,
+  robfig/cron v3.0.1 parsing (5 alan, descriptor, varsayılan UTC, CRON_TZ).
+- Scheduler ayrı bağlantıda session advisory lock ile lider seçer. Lock scope'u
+  gerçek periodic tablo OID'sidir; farklı search_path ön ekleri aynı tabloya
+  yönelirse de tek lider vardır. Scheduling transaction'ı lock'u tutan bağlantıda
+  çalışır; disconnect sonrası eski lider yazamaz. Diğer instance devralır.
+- In-memory takvim yerine kalıcı next_run_at; occurrence işi + cursor tek
+  transaction. Kalıcı unique slot key replay'i engeller. Kesintide catch-up:
+  tick başına 32 schedule, schedule başına 100 occurrence; tick aralığı 1 sn.
+- Her Run instance'ı LISTEN ve scheduler için pool dışında toplam 2 bağlantı
+  kullanır. Session advisory lock nedeniyle transaction-pooling proxy uygun değil.
+- `workflow.go`: StartWorkflow / StartWorkflowTx / GetWorkflow, Sequence ve
+  DependsOn ile DAG. Topolojik doğrulama; 1..1000 adım sınırı.
+- RegisterStep[T,O] typed output üretir; Job.Output completion ile aynı tx'de
+  yazılır. DependencyOutput[T] doğrudan bağımlılıkların committed çıktısını okur.
+  Normal Register çıktısı null; compensation kendi başarılı adımının çıktısını
+  da alır. JSON encoding hatası retry sebebidir.
+- Workflow ilerlemesi row lock + SKIP LOCKED ile birden çok instance'ta güvenli.
+  Sonuç commit'i sonrası yeni adım yaratılmadan crash olursa reconciliation devam
+  eder. Yeni job ve step bağlantısı aynı transaction'dır; orphan job oluşmaz.
+- Kalıcı hata/Cancel ileri yolu durdurur; queued forward işleri iptal edilir,
+  running dallar sonuçlanana kadar telafi başlamaz. Geç başarılı dal telafi edilir.
+- Saga, completed adımları ters topolojik sırada tek tek telafi eder. Parallel
+  telafi yerine dependency sırası seçildi. Telafi normal lease/retry semantiğinde
+  çalışır; limitte compensation_failed görünür kalır, otomatik baştan başlamaz.
+- Maintenance en son kontrol zamanına göre döner; 32'den fazla stalled workflow
+  yeni workflow'u aç bırakmaz. Workflow cancellation için job index'i eklendi.
+- Migration'lar: 003 orchestration, 004 maintenance fairness, 005 workflow-job
+  index. Geliştirmede uygulanmış migration değiştirilmedi; takip eden migration
+  eklendi. İlk iki migration da değişmedi.
+- `examples/order/main.go`: actual DB business state üzerinden payment → stock
+  → shipping; shipping başarısızsa stock release → refund. İşler ve sipariş
+  StartWorkflowTx ile birlikte commit edilir. Örnek her iki sonucu assert eder.
+- `scripts/verify.sh` artık order örneğini de çalıştırır; README API, liderlik,
+  catch-up, workflow diyagramı ve saga sınırlamalarıyla güncellendi.
+
+### Aşama 3 — doğrulama kanıtı (2026-10-13)
+
+WSL Ubuntu + Docker'da agent çalıştırdı:
+
+- `go vet ./...`: başarılı.
+- `go test -race -count=1 -v ./...`: **36 PASS**, 29 gerçek Postgres entegrasyon
+  testi + 7 unit test, skip yok; son koşu `ok conveyor 9.980s`.
+- Lideri pg_terminate_backend ile düşürme ve canlı scheduler takeover, aynı
+  tabloya farklı search_path ile tek lider, catch-up/replay ve cursor rollback.
+- Workflow transaction rollback, sequence/output, iki client ile parallel DAG
+  join, ters saga/retry, compensation failure, geç tamamlanan parallel dal,
+  crash sonrası reconciliation, fairness ve adım metadata yazımı hatasında
+  orphan job oluşmamasını doğrulayan testler.
+- Basic örnek: job=44 completed/1, job=45 completed/2, job=46 discarded/3.
+- Order örnek: workflow=5 completed / paid=true reserved=true shipped=true;
+  workflow=6 compensated / paid=false reserved=false shipped=false.
+- Queue sonucuna output eklenmesi sonrası 100.000 job çökme testi tekrarlandı:
+  **PASS jobs=100000 effects=100000 lost=0 retried_jobs=240
+  repeated_effect_jobs=28 lease_expiries=240 duration=46.307s**.
+  4 process x 16 handler, 20 kill/restart, seed=42. Başarılı schema temizlendi.
+  Sonraki leader OID/index değişiklikleri final vet/race ile doğrulandı.
+
+Tekrar doğrulama:
+
+```powershell
+wsl -d Ubuntu -- bash /mnt/d/Personal/conveyor/scripts/verify.sh
+wsl -d Ubuntu -- bash /mnt/d/Personal/conveyor/scripts/crashtest.sh -jobs 100000 -workers 4 -concurrency 16 -kills 20 -seed 42
+```
+
+### Aşama 3 sınırları / önemli dosyalar
+
+- Saga completed olmayan adımın kısmi yan etkilerini otomatik geri alamaz;
+  failing handler kendi kısmi etkisini temizlemeli. Compensation belirtilmeyen
+  adım geri alınmaz. Forward ve compensation idempotent olmalı; exactly-once yok.
+- Context'i dinlemeyen, lease'i kaybolmuş handler geç dış yan etki üretebilir.
+  Kuyruk fencing'i dış servisi korumaz. Bu README'de açıklandı.
+- Compensated, tanımlanmış telafilerin bitmesi demektir. CompensationFailed
+  inceleme gerektirir; bu aşamada workflow'yu elle yeniden başlatma API'si yok.
+- Schedule catch-up birikmiş iş yükü yaratabilir; occurrences birbirini beklemez.
+- `periodic.go`, `periodic_test.go`, `workflow.go`, `workflow_test.go`,
+  `examples/order/main.go`, `migrations/003_orchestration.sql`,
+  `migrations/004_workflow_fairness.sql`, `migrations/005_workflow_jobs_index.sql`.
+- Yükseltmede worker'ları durdurup Migrate çalıştırın; bütün instance'lar aynı
+  handler/output sözleşmesini kullanmalı.
+
+### Sonraki oturum — Aşama 4
+
+1. Prometheus: queue depth, handler duration, success/failure, retries.
+2. Go html/template + htmx dashboard: listeler, detaylar, retry/cancel/discard.
+3. CLI: migrate, stats, retry vb.; admin aksiyonlarında lease/workflow güvenliği.
+4. Aşama 5: hardware/metotla benchmark, CI Postgres + vet/race, Godoc örnekleri.
+
+## Aşama 2 geçmiş kaydı
 
 ### Aşama 2 — tamamlananlar ve kararlar
 
@@ -68,7 +160,7 @@ hazırlık koşusunun boş `conveyor_crash_1791907477426503163` schema'sı incel
 politikası gereği yerel DB'de korundu. Container Git ownership hatası için
 crash scriptinde yalnız `go build -buildvcs=false` kullanıldı.
 
-### Sonraki oturum
+### Aşama 2 sonundaki plan (Aşama 3 maddeleri artık tamamlandı)
 
 1. Aşama 3: cron ifadeleri + advisory lock ile tek lider scheduling.
 2. Önce sıralı workflow, çıktı aktarımı ve saga telafisi; sonra DAG.

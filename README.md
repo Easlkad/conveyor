@@ -1,9 +1,9 @@
 # conveyor
 
-Postgres üzerinde Go background job kuyruğu. Portfolyo projesinin **2. aşaması**:
+Postgres üzerinde Go background job kuyruğu. Portfolyo projesinin **3. aşaması**:
 tip güvenli worker kaydı, transactional enqueue, bağımsız kuyruklar, öncelik,
 concurrency, retry/discard, graceful shutdown, lease/heartbeat/rescuer,
-zamanlama, unique jobs, iptal ve LISTEN/NOTIFY.
+zamanlama, unique jobs, iptal, LISTEN/NOTIFY, kalıcı cron ve DAG/saga workflow.
 
 ## Hızlı başlangıç (Windows + WSL Ubuntu)
 
@@ -14,6 +14,7 @@ için PATH üzerinde GCC ve `CGO_ENABLED=1` gerekir. Docker WSL Ubuntu içinde:
 wsl -d Ubuntu -- bash -lc 'cd /mnt/d/Personal/conveyor && docker compose up -d --wait'
 $env:DATABASE_URL = 'postgres://conveyor:conveyor@127.0.0.1:55432/conveyor?sslmode=disable'
 go run ./examples/basic
+go run ./examples/order
 ```
 
 Bu makinedeki GCC 6.3 yalnız 32-bit derlediğinden Windows race derlemesi başarısız
@@ -25,7 +26,7 @@ wsl -d Ubuntu -- bash /mnt/d/Personal/conveyor/scripts/verify.sh
 ```
 
 Bu komut Postgres'i başlatır, Go 1.27.2 container'ını geçici olarak çalıştırır,
-test sonuçlarını terminale yazar. Go dependency/build cache'leri conveyor'a ait
+test sonuçlarını ve iki örneğin doğrulamasını terminale yazar. Go dependency/build cache'leri conveyor'a ait
 Docker volume'larında tutulur. Yalnız WSL Linux Docker için host network kullanır.
 
 Örnek üç işi aynı transaction ile ekler: biri ilk denemede tamamlanır, biri
@@ -198,6 +199,130 @@ stateDiagram-v2
 
 Terminal durumlar completed, cancelled ve discarded'dır.
 
+## Cron ve lider seçimi
+
+```go
+err := client.UpsertPeriodic(ctx, conveyor.PeriodicJob{
+    Name:"collect-jobs",
+    Spec:"*/15 * * * *",
+    Args:CollectArgs{Source:"example"},
+    Options:conveyor.EnqueueOptions{Queue:"collect", MaxAttempts:5},
+})
+// Tanımı silmek gelecekteki işleri durdurur; mevcut işler korunur.
+err = client.RemovePeriodic(ctx, "collect-jobs")
+```
+
+Tanımlar Postgres'te tutulur; local config listelerini instance'lar arasında
+eşitlemek gerekmez. `Run` cron zamanlayıcısını da başlatır. Her client scheduler
+için pool dışında bir ek bağlantı kullanır (LISTEN ile toplam iki ek bağlantı).
+Schema başına yalnız bir bağlantı session advisory lock tutar; liderin scheduling
+transaction'ları aynı bağlantıda çalışır. Bağlantı kopunca lock bırakılır ve başka
+instance yaklaşık bir sonraki saniyelik kontrolde lider olabilir. Lock scope'u
+çözümlenen periodic tablosunun OID'sidir; farklı search_path ön ekleri aynı
+tablolara yöneliyorsa da tek lider seçilir. Session locking için doğrudan Postgres veya session
+pooling kullanın; transaction pooling arkasında scheduler çalıştırmayın.
+
+Beş alanlı standart cron ve `@every 1m` gibi descriptor'lar robfig/cron v3 ile
+ayrıştırılır. Varsayılan saat dilimi UTC; `CRON_TZ=Europe/Istanbul 0 9 * * *`
+gibi açık bir saat dilimi verilebilir. Hesaplamanın başlangıcı DB saatidir.
+İmkânsız takvimler ve bozuk ifadeler kayıt sırasında reddedilir.
+
+Her occurrence işi ve sonraki zaman aynı transaction'da kaydedilir. Occurrence
+anahtarı schedule adı + UTC zamanı içerir; tekrar scheduling mevcut işi döndürür.
+`conveyor:periodic:` unique key prefix'i scheduler'a ayrılmıştır. Uygulama bu
+prefix ile iş eklememelidir. İlerlemenin commit'i sonrası restart aynı noktadan
+devam eder. Kesinti sırasında kaçan dönemler **catch-up** edilir: tick başına
+en fazla 32 tanım ve tanım başına 100 occurrence. Büyük kesintiler arka arkaya
+tick'lerde iş yükü oluşturabilir. Enqueued iş gecikebilir, önceki occurrence
+çalışırken sonraki başlayabilir; tam zamanında veya çakışmadan yürütme garantisi yoktur.
+
+Upsert aynı spec metni için next_run_at'ı korur; spec değişirse DB saatinden
+sonraki occurrence ile başlar. Args/options değişikliği gelecekte oluşturulacak
+işlere uygulanır. Enqueued işler korunur. Periodic seçeneklerinde RunAt/UniqueKey
+verilemez; zaman ve anahtarı scheduler yönetir. Kalıcı slot deduplication'ı yan
+etkiyi exactly-once yapmaz; handler retry/crash nedeniyle yeniden çalışabilir.
+
+## Workflow, DAG ve saga
+
+```go
+workflow, err := client.StartWorkflow(ctx, "order", conveyor.Sequence(
+    conveyor.WorkflowStep{Name:"payment", Args:PayArgs{OrderID:id}, Compensation:RefundArgs{OrderID:id}},
+    conveyor.WorkflowStep{Name:"stock", Args:StockArgs{OrderID:id}, Compensation:ReleaseArgs{OrderID:id}},
+    conveyor.WorkflowStep{Name:"shipping", Args:ShipArgs{OrderID:id}},
+))
+snapshot, err := client.GetWorkflow(ctx, workflow.ID)
+```
+
+Tam çalışan ve sonuçlarını doğrulayan örnek `examples/order/main.go` içindedir.
+`StartWorkflowTx`, sipariş kaydı ve akışın caller'ın pgx.Tx'i içinde birlikte
+commit/rollback olmasını sağlar. Başlangıçta tüm tanım ve yalnız kök işler aynı
+transaction'da yazılır. Start metotları workflow başlığını döndürür; adımlar ve
+işler için `GetWorkflow` tutarlı bir DB snapshot'ı döndürür.
+
+`Sequence` önceki adıma bağımlılık ekler. DAG için `WorkflowStep.DependsOn`
+adım isimlerini belirtin: örneğin ödeme sonrası stok ve fatura paralel,
+kargo her ikisine bağımlı olabilir. Verilen liste topolojik sırada olmak zorunda
+değildir. Boş/tekrarlanan isimler, bilinmeyen/tekrarlanan bağımlılıklar ve döngüler
+DB'ye yazmadan reddedilir. Akışta 1–1000 adım desteklenir. Adımların kuyruğu,
+önceliği ve deneme limiti Options ile verilir; RunAt/UniqueKey workflow'a ayrılmıştır.
+Paralellik aynı queue/instance concurrency limitlerini kullanır.
+
+Çıktı üreten worker'ı `RegisterStep` ile kaydedin:
+
+```go
+err := conveyor.RegisterStep(&workers, func(ctx context.Context, j *conveyor.TypedJob[StockArgs]) (Receipt, error) {
+    payment, err := conveyor.DependencyOutput[Receipt](j.Job, "payment")
+    if err != nil { return Receipt{}, err }
+    return reserveStock(ctx, j.Args.OrderID, payment)
+})
+```
+
+Output JSON olarak successful job completion ile **aynı transaction'da** yazılır.
+Sonraki handler doğrudan bağımlılıklarının committed çıktılarını `Job.Inputs`
+veya `DependencyOutput[T]` ile alır. Normal Register kullanan adımın çıktısı null
+olarak okunur. Compensation handler'a kendi başarılı adımının çıktısı da verilir.
+Geçersiz çıktı encoding'i hata sayılır ve retry edilir. Çıktıların boyutunu
+kontrol altında tutun; büyük içerik yerine saklama anahtarı döndürün.
+
+Worker transaction'ı yalnız kendi sonucu içindir. Bakım döngüsü bağımlılıkları
+tamamlanmış yeni işleri workflow row lock altında oluşturur. Job insertion,
+adım-job bağlantısı ve workflow ilerlemesi tek transaction'dır. Sonuç commit'i
+ile bir sonraki adımın oluşturulması arasındaki crash, ilerlemeyi kaybettirmez:
+yeni instance DB durumundan devam eder. Birden fazla instance SKIP LOCKED ile
+ilerletebilir. Kontrol sırası en son kontrol zamanıyladır; bekleyen eski
+workflow'lar yenileri aç bırakmaz. İlerleme aralığı RescueInterval ile aynıdır.
+
+Retryable adım yeniden denenir; **discarded veya cancelled** adım ileri yolu
+durdurup workflow'u compensating yapar. Yeni forward iş oluşturulmaz;
+available/scheduled/retryable forward işler cancelled yapılır. Running paralel
+adımların sonuçlanması beklenir; geç tamamlanan başarılı dal da telafiye katılır.
+Lease'i kaybolan dal rescuer ile tekrar pending hale gelince iptal edilebilir.
+
+Başarılı adımların opsiyonel Compensation işleri ters topolojik sırada **tek tek**
+çalışır. Bu, stok bırakmanın ödeme iadesinden önce bitmesini sağlar. Bağımsız
+dallar arasındaki sıra tanımın kararlı topolojik sırasıdır, duvar saati değildir.
+Telafi işi forward adımın queue/priority/max_attempts seçeneklerini kullanır;
+aynı lease, retry ve hata geçmişi semantiğine sahiptir. Telafi de limitte başarısız
+olursa workflow compensation_failed olur ve hata görünür kalır; otomatik olarak
+başarılı sayılmaz veya baştan başlatılmaz. GetWorkflow üzerinden incelenmelidir.
+
+Saga yalnız **completed** adımları telafi eder. Hata döndürmeden veya queue
+sonucunu kaydetmeden önce üretilmiş kısmi yan etkilerin temizliği handler'ın
+sorumluluğundadır. Telafi tanımlanmamış başarılı adımlar geri alınmaz; compensated
+durumu, tanımlanan telafilerin tamamlandığını ifade eder. Context'i dinlemeyen
+eski handler dış serviste geç yan etki üretebilir. Bu nedenle hem forward hem
+compensation işlemlerinde idempotency ve dış servisin uygun koruma mekanizmaları
+gerekir. Saga bir dağıtık transaction veya exactly-once garantisi değildir.
+
+```mermaid
+stateDiagram-v2
+    [*] --> running
+    running --> completed: tüm adımlar başarılı
+    running --> compensating: adım discarded / cancelled
+    compensating --> compensated: running dallar sonuçlandı ve telafiler tamamlandı
+    compensating --> compensation_failed: telafi discarded / cancelled
+```
+
 ## Testler
 
 ```powershell
@@ -217,7 +342,10 @@ commit/rollback ve commit öncesi görünmezlik, iki client ile 60 job'ın birer
 alınması, queue limitleri, kilitli işi atlama, öncelik, retry zamanı ve hata
 geçmişi, discard, panic, bozuk payload, normal drain ve shutdown timeout;
 unique enqueue yarışı/rollback, lease kurtarma/limit/eski deneme koruması,
-heartbeat, instance'lar arası iptal, zamanlama ve commit sonrası bildirimle uyanma.
+heartbeat, instance'lar arası iptal, zamanlama ve commit sonrası bildirimle uyanma;
+cron catch-up/atomic cursor, lider bağlantısını keserek devralma, workflow
+transaction/çıktı aktarımı, paralel DAG join, ters saga sırası, telafi retry/hatası,
+paralel dalın geç başarısı, crash sonrası reconciliation ve bakım adaleti.
 
 ### Çökme testi
 
@@ -257,6 +385,12 @@ Tasarım öncesi incelendi; kaynaklardan kod kopyalanmadı:
 - [Sidekiq best practices](https://github.com/sidekiq/sidekiq/wiki/Best-Practices):
   küçük JSON argümanları ve idempotent handler gereksinimi. Conveyor Redis yerine
   uygulamanın Postgres transaction'ını kullanır.
+- [Oban periodic jobs](https://oban.hexdocs.pm/periodic_jobs.html): tek liderin
+  zamanlaması fikri. Conveyor schedule cursor'ını kalıcı tutar ve kaçırılan
+  dönemleri sınırlı gruplar halinde yakalar.
+- [robfig/cron v3](https://pkg.go.dev/github.com/robfig/cron/v3): cron parsing ve
+  Next hesaplaması bağımlılığıdır; in-memory runner yerine Conveyor'ın kalıcı
+  Postgres scheduler'ı kullanılır.
 
-Benchmark, workflow/cron, dashboard, metrikler ve CLI sonraki
+Benchmark, dashboard, metrikler ve CLI sonraki
 aşamalardadır. Henüz ölçülmemiş throughput veya production güvenilirliği iddiası yoktur.
