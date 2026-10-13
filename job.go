@@ -28,18 +28,20 @@ const (
 
 // Job is the persisted job metadata. Lower Priority values run first.
 type Job struct {
-	ID          int64
-	Kind        string
-	Queue       string
-	Args        json.RawMessage
-	State       State
-	Priority    int
-	Attempt     int
-	MaxAttempts int
-	RunAt       time.Time
-	CreatedAt   time.Time
-	StartedAt   *time.Time
-	FinishedAt  *time.Time
+	ID             int64
+	Kind           string
+	Queue          string
+	Args           json.RawMessage
+	State          State
+	Priority       int
+	Attempt        int
+	MaxAttempts    int
+	RunAt          time.Time
+	CreatedAt      time.Time
+	StartedAt      *time.Time
+	FinishedAt     *time.Time
+	LeaseExpiresAt *time.Time
+	UniqueKey      *string
 }
 
 // TypedJob provides decoded arguments and metadata to a worker.

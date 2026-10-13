@@ -16,12 +16,15 @@ import (
 
 // Config controls worker execution. Limits apply per Client, not globally.
 type Config struct {
-	Queues          map[string]int
-	PollInterval    time.Duration
-	ShutdownTimeout time.Duration
-	RetryBase       time.Duration
-	RetryMax        time.Duration
-	Logger          *slog.Logger
+	Queues            map[string]int
+	PollInterval      time.Duration
+	ShutdownTimeout   time.Duration
+	RetryBase         time.Duration
+	RetryMax          time.Duration
+	Logger            *slog.Logger
+	LeaseDuration     time.Duration
+	HeartbeatInterval time.Duration
+	RescueInterval    time.Duration
 }
 
 type Client struct {
@@ -30,6 +33,8 @@ type Client struct {
 	handlers map[string]workerFunc
 	kinds    []string
 	running  atomic.Bool
+	wakeMu   sync.Mutex
+	wake     chan struct{}
 }
 
 // NewClient accepts a caller-owned pool. An empty Workers registry is valid for
@@ -56,6 +61,18 @@ func NewClient(pool *pgxpool.Pool, workers *Workers, config Config) (*Client, er
 	if config.Logger == nil {
 		config.Logger = slog.Default()
 	}
+	if config.LeaseDuration == 0 {
+		config.LeaseDuration = 30 * time.Second
+	}
+	if config.HeartbeatInterval == 0 {
+		config.HeartbeatInterval = config.LeaseDuration / 3
+	}
+	if config.RescueInterval == 0 {
+		config.RescueInterval = time.Second
+	}
+	if config.LeaseDuration < time.Microsecond || config.HeartbeatInterval <= 0 || config.HeartbeatInterval >= config.LeaseDuration || config.RescueInterval <= 0 {
+		return nil, errors.New("conveyor: invalid lease/heartbeat/rescue configuration")
+	}
 	queues := make(map[string]int)
 	if len(config.Queues) == 0 {
 		queues["default"] = 1
@@ -67,7 +84,7 @@ func NewClient(pool *pgxpool.Pool, workers *Workers, config Config) (*Client, er
 		queues[name] = concurrency
 	}
 	config.Queues = queues
-	c := &Client{pool: pool, config: config, handlers: make(map[string]workerFunc)}
+	c := &Client{pool: pool, config: config, handlers: make(map[string]workerFunc), wake: make(chan struct{})}
 	if workers != nil {
 		workers.mu.RLock()
 		defer workers.mu.RUnlock()
@@ -83,13 +100,17 @@ type EnqueueOptions struct {
 	Queue       string
 	Priority    int
 	MaxAttempts int
+	RunAt       time.Time
+	// UniqueKey is permanent for this kind + queue while the job row exists.
+	// An empty key disables deduplication. Conflicts return the original job.
+	UniqueKey string
 }
 
-const columns = `id, kind, queue, args, state, priority, attempt, max_attempts, run_at, created_at, started_at, finished_at`
+const columns = `id, kind, queue, args, state, priority, attempt, max_attempts, run_at, created_at, started_at, finished_at, lease_expires_at, unique_key`
 
 func scanJob(row pgx.Row) (*Job, error) {
 	j := new(Job)
-	err := row.Scan(&j.ID, &j.Kind, &j.Queue, &j.Args, &j.State, &j.Priority, &j.Attempt, &j.MaxAttempts, &j.RunAt, &j.CreatedAt, &j.StartedAt, &j.FinishedAt)
+	err := row.Scan(&j.ID, &j.Kind, &j.Queue, &j.Args, &j.State, &j.Priority, &j.Attempt, &j.MaxAttempts, &j.RunAt, &j.CreatedAt, &j.StartedAt, &j.FinishedAt, &j.LeaseExpiresAt, &j.UniqueKey)
 	return j, err
 }
 
@@ -129,7 +150,18 @@ func enqueue(ctx context.Context, db queryer, args Args, opts EnqueueOptions) (*
 	if opts.MaxAttempts < 1 {
 		return nil, errors.New("conveyor: max attempts must be positive")
 	}
-	return scanJob(db.QueryRow(ctx, `INSERT INTO conveyor_jobs (kind,queue,args,priority,max_attempts) VALUES ($1,$2,$3,$4,$5) RETURNING `+columns, kind, opts.Queue, payload, opts.Priority, opts.MaxAttempts))
+	var runAt *time.Time
+	if !opts.RunAt.IsZero() {
+		runAt = &opts.RunAt
+	}
+	var key *string
+	if opts.UniqueKey != "" {
+		key = &opts.UniqueKey
+	}
+	return scanJob(db.QueryRow(ctx, `INSERT INTO conveyor_jobs (kind,queue,args,priority,max_attempts,run_at,state,unique_key)
+ VALUES ($1,$2,$3,$4,$5,COALESCE($6::timestamptz,now()),CASE WHEN $6::timestamptz > now() THEN 'scheduled' ELSE 'available' END,$7)
+ ON CONFLICT (kind,queue,unique_key) DO UPDATE SET unique_key=EXCLUDED.unique_key
+ RETURNING `+columns, kind, opts.Queue, payload, opts.Priority, opts.MaxAttempts, runAt, key))
 }
 
 // GetJob retrieves persisted metadata; missing IDs return pgx.ErrNoRows.
@@ -143,17 +175,18 @@ func (c *Client) claim(ctx context.Context, queue string) (*Job, error) {
  WHERE queue=$1 AND kind=ANY($2::text[]) AND state IN ('available','retryable')
  AND run_at <= now() AND attempt < max_attempts
  ORDER BY priority, run_at, id FOR UPDATE SKIP LOCKED LIMIT 1
- ) UPDATE conveyor_jobs j SET state='running', attempt=attempt+1, started_at=now(), finished_at=NULL
- FROM picked WHERE j.id=picked.id RETURNING j.`+qualifiedColumns(), queue, c.kinds))
+ ) UPDATE conveyor_jobs j SET state='running', attempt=attempt+1, started_at=now(), finished_at=NULL,
+ lease_expires_at=clock_timestamp()+($3::bigint * interval '1 microsecond')
+ FROM picked WHERE j.id=picked.id RETURNING j.`+qualifiedColumns(), queue, c.kinds, c.config.LeaseDuration.Microseconds()))
 }
 
 func qualifiedColumns() string {
-	return `id, j.kind, j.queue, j.args, j.state, j.priority, j.attempt, j.max_attempts, j.run_at, j.created_at, j.started_at, j.finished_at`
+	return `id, j.kind, j.queue, j.args, j.state, j.priority, j.attempt, j.max_attempts, j.run_at, j.created_at, j.started_at, j.finished_at, j.lease_expires_at, j.unique_key`
 }
 
 // Run blocks until cancellation and graceful draining. On timeout it cancels
 // handler contexts and returns context.DeadlineExceeded. A handler that ignores cancellation
-// retains its running job until it returns; it is never concurrently requeued.
+// may continue executing after its lease expires. Handlers must be idempotent.
 func (c *Client) Run(ctx context.Context) error {
 	if len(c.handlers) == 0 {
 		return errors.New("conveyor: no workers registered")
@@ -165,6 +198,9 @@ func (c *Client) Run(ctx context.Context) error {
 	defer stop()
 	workCtx, cancelWork := context.WithCancel(context.WithoutCancel(ctx))
 	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); c.listen(fetchCtx) }()
+	go func() { defer wg.Done(); c.maintain(fetchCtx) }()
 	failures := make(chan error, 1)
 	for queue, concurrency := range c.config.Queues {
 		for i := 0; i < concurrency; i++ {
@@ -205,6 +241,7 @@ func (c *Client) Run(ctx context.Context) error {
 
 func (c *Client) loop(fetchCtx, workCtx context.Context, queue string) error {
 	for fetchCtx.Err() == nil {
+		wake := c.wakeup()
 		job, err := c.claim(fetchCtx, queue)
 		if err != nil {
 			if fetchCtx.Err() != nil {
@@ -213,17 +250,23 @@ func (c *Client) loop(fetchCtx, workCtx context.Context, queue string) error {
 			if !errors.Is(err, pgx.ErrNoRows) {
 				c.config.Logger.Error("claim failed", "queue", queue, "error", err)
 			}
-			if !pause(fetchCtx, c.config.PollInterval) {
+			if !waitWake(fetchCtx, wake, c.config.PollInterval) {
 				return nil
 			}
 			continue
 		}
-		err = execute(workCtx, c.handlers[job.Kind], job)
+		err = c.perform(workCtx, job)
+		if errors.Is(err, ErrLeaseLost) {
+			continue
+		}
 		// Persistence must outlive fetch/handler cancellation. If it fails, stop
 		// fetching and expose the failure rather than pretending the job completed.
 		persistCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		finishErr := c.finish(persistCtx, job, err)
 		cancel()
+		if errors.Is(finishErr, ErrLeaseLost) {
+			continue
+		}
 		if finishErr != nil {
 			return fmt.Errorf("conveyor: persist job %d outcome: %w", job.ID, finishErr)
 		}
@@ -261,13 +304,13 @@ func (c *Client) finish(ctx context.Context, job *Job, workErr error) error {
 	}
 	tag, err := tx.Exec(ctx, `UPDATE conveyor_jobs SET state=$3,
  run_at=CASE WHEN $3='retryable' THEN now()+($4::bigint * interval '1 microsecond') ELSE run_at END,
- finished_at=CASE WHEN $3 IN ('completed','discarded') THEN now() ELSE NULL END
- WHERE id=$1 AND attempt=$2 AND state='running'`, job.ID, job.Attempt, state, delay.Microseconds())
+ finished_at=CASE WHEN $3 IN ('completed','discarded') THEN now() ELSE NULL END, lease_expires_at=NULL
+ WHERE id=$1 AND attempt=$2 AND state='running' AND lease_expires_at > clock_timestamp()`, job.ID, job.Attempt, state, delay.Microseconds())
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() != 1 {
-		return errors.New("job no longer owned by this attempt")
+		return ErrLeaseLost
 	}
 	if workErr != nil {
 		if _, err = tx.Exec(ctx, `INSERT INTO conveyor_job_errors(job_id,attempt,error) VALUES ($1,$2,$3)`, job.ID, job.Attempt, workErr.Error()); err != nil {
