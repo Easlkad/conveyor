@@ -16,6 +16,7 @@ import (
 
 // Config controls worker execution. Limits apply per Client, not globally.
 type Config struct {
+	Metrics           *Metrics
 	Queues            map[string]int
 	PollInterval      time.Duration
 	ShutdownTimeout   time.Duration
@@ -256,7 +257,14 @@ func (c *Client) loop(fetchCtx, workCtx context.Context, queue string) error {
 			}
 			continue
 		}
+		if m := c.config.Metrics; m != nil && job.Attempt > 1 {
+			m.retries.WithLabelValues(job.Queue, job.Kind).Inc()
+		}
+		started := time.Now()
 		err = c.perform(workCtx, job)
+		if m := c.config.Metrics; m != nil {
+			m.duration.WithLabelValues(job.Queue, job.Kind).Observe(time.Since(started).Seconds())
+		}
 		if errors.Is(err, ErrLeaseLost) {
 			continue
 		}
@@ -270,6 +278,16 @@ func (c *Client) loop(fetchCtx, workCtx context.Context, queue string) error {
 		}
 		if finishErr != nil {
 			return fmt.Errorf("conveyor: persist job %d outcome: %w", job.ID, finishErr)
+		}
+		if m := c.config.Metrics; m != nil {
+			outcome := "completed"
+			if err != nil {
+				outcome = "retryable"
+				if job.Attempt >= job.MaxAttempts {
+					outcome = "discarded"
+				}
+			}
+			m.outcomes.WithLabelValues(job.Queue, job.Kind, outcome).Inc()
 		}
 		if err != nil {
 			c.config.Logger.Warn("job failed", "id", job.ID, "attempt", job.Attempt, "error", err)
