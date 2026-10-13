@@ -1,0 +1,46 @@
+name: Go and Postgres
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DATABASE_URL: postgres://conveyor:conveyor@127.0.0.1:5432/conveyor?sslmode=disable
+      CGO_ENABLED: '1'
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: conveyor
+          POSTGRES_PASSWORD: conveyor
+          POSTGRES_DB: conveyor
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U conveyor -d conveyor"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Vet and race tests against Postgres (no skips)
+        run: bash scripts/test.sh
+      - name: End-to-end examples and CLI
+        run: |
+          go run ./examples/basic
+          go run ./examples/order
+          go run ./examples/monitor -check
+          go run ./cmd/conveyor migrate
+          go run ./cmd/conveyor stats

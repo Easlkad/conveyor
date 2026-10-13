@@ -13,4 +13,4 @@ docker run --rm --network host \
   -e "DATABASE_URL=postgres://conveyor:conveyor@127.0.0.1:${CONVEYOR_POSTGRES_PORT:-55432}/conveyor?sslmode=disable" \
   -e CGO_ENABLED=1 \
   golang:1.27.2 \
-  bash -c 'go version && go vet ./... && go test -race -count=1 -v ./... && go run ./examples/basic && go run ./examples/order && go run ./examples/monitor -check && go run ./cmd/conveyor migrate && go run ./cmd/conveyor stats'
+  bash -c 'go version && bash scripts/test.sh && go run ./examples/basic && go run ./examples/order && go run ./examples/monitor -check && go run ./cmd/conveyor migrate && go run ./cmd/conveyor stats'
