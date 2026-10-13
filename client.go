@@ -106,11 +106,11 @@ type EnqueueOptions struct {
 	UniqueKey string
 }
 
-const columns = `id, kind, queue, args, state, priority, attempt, max_attempts, run_at, created_at, started_at, finished_at, lease_expires_at, unique_key`
+const columns = `id, kind, queue, args, state, priority, attempt, max_attempts, run_at, created_at, started_at, finished_at, lease_expires_at, unique_key, output, workflow_id, step_name, compensation`
 
 func scanJob(row pgx.Row) (*Job, error) {
 	j := new(Job)
-	err := row.Scan(&j.ID, &j.Kind, &j.Queue, &j.Args, &j.State, &j.Priority, &j.Attempt, &j.MaxAttempts, &j.RunAt, &j.CreatedAt, &j.StartedAt, &j.FinishedAt, &j.LeaseExpiresAt, &j.UniqueKey)
+	err := row.Scan(&j.ID, &j.Kind, &j.Queue, &j.Args, &j.State, &j.Priority, &j.Attempt, &j.MaxAttempts, &j.RunAt, &j.CreatedAt, &j.StartedAt, &j.FinishedAt, &j.LeaseExpiresAt, &j.UniqueKey, &j.Output, &j.WorkflowID, &j.StepName, &j.Compensation)
 	return j, err
 }
 
@@ -181,7 +181,7 @@ func (c *Client) claim(ctx context.Context, queue string) (*Job, error) {
 }
 
 func qualifiedColumns() string {
-	return `id, j.kind, j.queue, j.args, j.state, j.priority, j.attempt, j.max_attempts, j.run_at, j.created_at, j.started_at, j.finished_at, j.lease_expires_at, j.unique_key`
+	return `id, j.kind, j.queue, j.args, j.state, j.priority, j.attempt, j.max_attempts, j.run_at, j.created_at, j.started_at, j.finished_at, j.lease_expires_at, j.unique_key, j.output, j.workflow_id, j.step_name, j.compensation`
 }
 
 // Run blocks until cancellation and graceful draining. On timeout it cancels
@@ -198,9 +198,10 @@ func (c *Client) Run(ctx context.Context) error {
 	defer stop()
 	workCtx, cancelWork := context.WithCancel(context.WithoutCancel(ctx))
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
 	go func() { defer wg.Done(); c.listen(fetchCtx) }()
 	go func() { defer wg.Done(); c.maintain(fetchCtx) }()
+	go func() { defer wg.Done(); c.schedule(fetchCtx) }()
 	failures := make(chan error, 1)
 	for queue, concurrency := range c.config.Queues {
 		for i := 0; i < concurrency; i++ {
@@ -304,8 +305,9 @@ func (c *Client) finish(ctx context.Context, job *Job, workErr error) error {
 	}
 	tag, err := tx.Exec(ctx, `UPDATE conveyor_jobs SET state=$3,
  run_at=CASE WHEN $3='retryable' THEN now()+($4::bigint * interval '1 microsecond') ELSE run_at END,
- finished_at=CASE WHEN $3 IN ('completed','discarded') THEN now() ELSE NULL END, lease_expires_at=NULL
- WHERE id=$1 AND attempt=$2 AND state='running' AND lease_expires_at > clock_timestamp()`, job.ID, job.Attempt, state, delay.Microseconds())
+ finished_at=CASE WHEN $3 IN ('completed','discarded') THEN now() ELSE NULL END, lease_expires_at=NULL,
+ output=CASE WHEN $3='completed' THEN $5::jsonb ELSE NULL END
+ WHERE id=$1 AND attempt=$2 AND state='running' AND lease_expires_at > clock_timestamp()`, job.ID, job.Attempt, state, delay.Microseconds(), job.Output)
 	if err != nil {
 		return err
 	}

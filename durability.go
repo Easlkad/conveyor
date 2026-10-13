@@ -124,7 +124,10 @@ func (c *Client) perform(ctx context.Context, job *Job) error {
 			}
 		}
 	}()
-	err := execute(handlerCtx, c.handlers[job.Kind], job)
+	err := c.loadInputs(handlerCtx, job)
+	if err == nil {
+		err = execute(handlerCtx, c.handlers[job.Kind], job)
+	}
 	stop()
 	if heartbeatErr := <-done; heartbeatErr != nil {
 		return heartbeatErr
@@ -138,6 +141,9 @@ func (c *Client) maintain(ctx context.Context) {
 		err := c.rescue(queryCtx)
 		if err == nil {
 			err = c.promote(queryCtx)
+		}
+		if err == nil {
+			err = c.advanceWorkflows(queryCtx)
 		}
 		cancel()
 		if err != nil && ctx.Err() == nil {

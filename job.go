@@ -42,6 +42,13 @@ type Job struct {
 	FinishedAt     *time.Time
 	LeaseExpiresAt *time.Time
 	UniqueKey      *string
+	Output         json.RawMessage
+	WorkflowID     *int64
+	StepName       *string
+	Compensation   bool
+	// Inputs contains committed outputs of direct dependencies, keyed by step
+	// name. Compensation jobs also receive their own forward step's output.
+	Inputs map[string]json.RawMessage
 }
 
 // TypedJob provides decoded arguments and metadata to a worker.
@@ -51,6 +58,57 @@ type TypedJob[T Args] struct {
 }
 type Handler[T Args] func(context.Context, *TypedJob[T]) error
 type workerFunc func(context.Context, *Job) error
+
+// RegisterStep registers a typed handler with a JSON-serializable result.
+// Its output is persisted atomically with successful job completion.
+func RegisterStep[T Args, O any](workers *Workers, handler func(context.Context, *TypedJob[T]) (O, error)) error {
+	if workers == nil || handler == nil {
+		return errors.New("conveyor: workers and handler are required")
+	}
+	var zero T
+	kind, err := argsKind(zero)
+	if err != nil {
+		return err
+	}
+	workers.mu.Lock()
+	defer workers.mu.Unlock()
+	if workers.handlers == nil {
+		workers.handlers = make(map[string]workerFunc)
+	}
+	if _, exists := workers.handlers[kind]; exists {
+		return fmt.Errorf("conveyor: duplicate worker %q", kind)
+	}
+	workers.handlers[kind] = func(ctx context.Context, j *Job) error {
+		var args T
+		if err := json.Unmarshal(j.Args, &args); err != nil {
+			return fmt.Errorf("decode %s: %w", kind, err)
+		}
+		output, err := handler(ctx, &TypedJob[T]{Job: *j, Args: args})
+		if err != nil {
+			return err
+		}
+		payload, err := json.Marshal(output)
+		if err != nil {
+			return fmt.Errorf("conveyor: encode output: %w", err)
+		}
+		j.Output = payload
+		return nil
+	}
+	return nil
+}
+
+// DependencyOutput decodes an output made available to a workflow handler.
+func DependencyOutput[O any](job Job, name string) (O, error) {
+	var output O
+	raw, ok := job.Inputs[name]
+	if !ok {
+		return output, fmt.Errorf("conveyor: dependency output %q unavailable", name)
+	}
+	if err := json.Unmarshal(raw, &output); err != nil {
+		return output, fmt.Errorf("conveyor: decode output %q: %w", name, err)
+	}
+	return output, nil
+}
 
 func marshalArgs(args Args) ([]byte, error) {
 	payload, err := json.Marshal(args)
