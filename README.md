@@ -1,8 +1,9 @@
 # conveyor
 
-Postgres üzerinde Go background job kuyruğu. Portfolyo projesinin **1. aşaması**:
+Postgres üzerinde Go background job kuyruğu. Portfolyo projesinin **2. aşaması**:
 tip güvenli worker kaydı, transactional enqueue, bağımsız kuyruklar, öncelik,
-concurrency, retry/discard ve graceful shutdown çalışır.
+concurrency, retry/discard, graceful shutdown, lease/heartbeat/rescuer,
+zamanlama, unique jobs, iptal ve LISTEN/NOTIFY.
 
 ## Hızlı başlangıç (Windows + WSL Ubuntu)
 
@@ -114,35 +115,88 @@ idempotency anahtarı veya aynı Postgres transaction'ında korunan bir yan etki
 kaydı kullanın. Transactional enqueue, dış servis yan etkisine exactly-once
 garantisi vermez.
 
-**Aşama 1 sınırı:** lease/heartbeat/rescuer henüz yok. Process kill/crash veya
-sonuç kaydı hatasından sonra running kalan işler otomatik kurtarılmaz; bu sürüm
-crash durumunda tam at-least-once teslim garantisini henüz sağlamaz. İkinci
-aşama bunu tamamlayacak ve ölçülebilir çökme testi ekleyecek. Unique jobs,
-zamanlanmış enqueue, LISTEN/NOTIFY ve kullanıcı kaynaklı iptal de ikinci aşamada.
+Claim sırasında iş varsayılan 30 saniyelik lease alır; heartbeat her 10 saniyede
+yeniler. Rescuer her saniye süresi dolan running işleri retryable yapar; deneme
+limiti dolmuşsa discarded yapar. Lease kaybı hata geçmişine yazılır. Süreler
+`LeaseDuration`, `HeartbeatInterval`, `RescueInterval` ile ayarlanır; heartbeat
+lease süresinden kısa olmalıdır. At-least-once modelinde crash sonrası yeniden
+çalıştırma mümkündür; deneme limiti, kalıcı hatalar ve kullanıcı iptali nedeniyle
+her işin başarıyla tamamlanması garanti edilmez.
+
+Heartbeat ve sonuç yazımı hem attempt numarasını hem lease geçerliliğini kontrol
+eder. Süresi dolmuş lease yenilenemez; eski worker yeni denemenin durumunu
+değiştiremez. Heartbeat DB hatasında handler context'i iptal edilir ve iş lease
+dolunca kurtarılır. Context'i dinlemeyen handler lease kaybından sonra yan etki
+üretebilir; bu kontroller yalnız kuyruk verisini korur. Idempotent handler şarttır.
+
+Her çalışan client LISTEN için pool dışında bir bağlantı açar. Bildirimler
+transaction commit'inden sonra gelir; rollback uyandırmaz. Listener koparsa
+yeniden bağlanır ve kuyruğu kontrol ettirir. Kaçırılan bildirimler polling ile
+telafi edilir. Kanal yalnız uyandırma içindir; argümanlar bildirimlere konmaz.
 
 Kapanışta fetch context iptal edilir; handler context normal drain sırasında
 iptal edilmez. ShutdownTimeout (varsayılan 30 sn) sonunda handler context'leri
 iptal edilir ve Run `context.DeadlineExceeded` döndürür. İptale uyan handler'ın
 hatası retry/discard olarak kaydedilir. Context'i dinlemeyen handler Go'da zorla
-durdurulamaz; iş handler dönene kadar running tutulur. Bitmeyen handler varken
-pool'u kapatmak sonuç yazımını engeller. Timeout durumunda process'i zorla
-sonlandırmak ikinci aşamaya kadar manuel kurtarma gerektirebilir.
+durdurulamaz; timeout sonrası heartbeat durur ve lease dolunca başka bir
+instance işi kurtarabilir. Normal drain boyunca heartbeat devam eder. Bitmeyen
+handler varken pool'u kapatmak sonuç yazımını engeller. Aynı client eski handler
+dönene kadar yeniden başlatılamaz.
+
+### Zamanlama, unique jobs ve iptal
+
+```go
+job, err := client.Enqueue(ctx, EmailArgs{To:"alice@example.com"}, conveyor.EnqueueOptions{
+    Queue:"emails",
+    RunAt:time.Now().Add(time.Hour),
+    UniqueKey:"order:42:confirmation",
+})
+job, err = client.Cancel(ctx, job.ID)
+```
+
+Gelecekteki RunAt scheduled durumuyla kaydedilir; bakım döngüsü zamanı gelince
+available yapar. RunAt sıfır veya geçmişteyse iş hemen available olur. Zamanlama
+DB saatine göre değerlendirilir; çalışmaya başlama tam zamanında garanti edilmez.
+
+UniqueKey, **kind + queue + anahtar** kapsamında Postgres unique constraint ile
+korunur. Eşzamanlı enqueue mevcut işi döndürür; ilk işin argümanları, zamanı ve
+seçenekleri korunur. Anahtar terminal durumlarda da tutulur; job satırı silinirse
+yeniden kullanılabilir. Boş anahtar deduplication yapmaz. Aktif işler için partial
+index yerine kalıcı anahtar seçildi: sipariş e-postasını tamamlandıktan sonra
+yeniden enqueue etmek de aynı işi döndürmelidir. Periyodik işler anahtarına dönem
+bilgisini eklemelidir. Unique enqueue dış servis yan etkisine exactly-once sağlamaz.
+
+Cancel pending veya running işi cancelled yapar; completed/discarded/cancelled
+işler durumunu korur. Çalışan handler iptali sonraki heartbeat
+kontrolünde görür (varsayılan 10 sn); DB sorunu da context'i iptal eder. Cancel
+sonrası handler sonucu cancelled durumunu değiştiremez. İptal edilmiş bir işin
+daha önce ürettiği yan etki geri alınmaz. Olmayan ID için pgx.ErrNoRows döner.
+
+Aşama 1'den yükseltirken `Migrate` çağrısını tekrarlayın. Yeni migration mevcut
+running işlere dolmuş lease verir. Migration öncesinde eski worker sürümünü
+durdurun; eski worker lease kurallarını bilmediğinden karma sürüm çalıştırmayın.
 
 ## Durumlar
 
 ```mermaid
 stateDiagram-v2
     [*] --> available: enqueue
+    [*] --> scheduled: gelecekteki run_at
+    scheduled --> available: zamanı geldi
     available --> running: claim / attempt++
     retryable --> running: run_at geldi / attempt++
     running --> completed: başarı
     running --> retryable: hata / attempt < max_attempts
     running --> discarded: hata / limit
+    running --> retryable: lease doldu / deneme hakkı var
+    running --> discarded: lease doldu / limit
+    scheduled --> cancelled: Cancel
+    available --> cancelled: Cancel
+    retryable --> cancelled: Cancel
+    running --> cancelled: Cancel / handler context iptali
 ```
 
-Şema `scheduled` ve `cancelled` durumlarını da tanır; bu aşamada bunlara geçiş
-sunan API yoktur. Aşama 2'de scheduled → available, running → retryable (lease
-dolması), available/scheduled/retryable/running → cancelled eklenecek.
+Terminal durumlar completed, cancelled ve discarded'dır.
 
 ## Testler
 
@@ -161,7 +215,31 @@ silmez. Test kullanıcısında schema oluşturma yetkisi gerekir.
 Test kapsamı: migration eşzamanlılığı/idempotency, gerçek sipariş + job
 commit/rollback ve commit öncesi görünmezlik, iki client ile 60 job'ın birer kez
 alınması, queue limitleri, kilitli işi atlama, öncelik, retry zamanı ve hata
-geçmişi, discard, panic, bozuk payload, normal drain ve shutdown timeout.
+geçmişi, discard, panic, bozuk payload, normal drain ve shutdown timeout;
+unique enqueue yarışı/rollback, lease kurtarma/limit/eski deneme koruması,
+heartbeat, instance'lar arası iptal, zamanlama ve commit sonrası bildirimle uyanma.
+
+### Çökme testi
+
+```powershell
+wsl -d Ubuntu -- bash /mnt/d/Personal/conveyor/scripts/crashtest.sh -jobs 100000 -workers 4 -concurrency 16 -kills 20 -seed 42
+```
+
+Test ayrı bir schema oluşturur ve COPY ile işleri toplu yükler. Her worker ayrı
+OS process'idir; coordinator rastgele process'i Kill ile öldürüp yeniden başlatır.
+Handler yan etki tablosuna job ID anahtarıyla `ON CONFLICT DO NOTHING` yazar;
+yan etki commit'i ile queue sonucu arasında 5 ms'lik kasıtlı çökme penceresi vardır.
+Deneme ledger'ı, yan etkisi yeniden denenmiş işleri de sayar. Sonuçta bütün işler
+completed, bütün yan etkiler mevcut ve doğru, kayıp iş sıfır olmalıdır. Test ayrıca
+lease kurtarma ve tekrar yan etki denemesinin gerçekleşmiş olmasını şart koşar.
+
+Varsayılan lease 2 sn, heartbeat 400 ms, rescue 100 ms ve deneme limiti 1000'dir;
+bunlar testin hızlanması için seçildi. Seed öldürme seçimlerini tekrarlar;
+process zamanlaması nedeniyle yeniden denenme sayıları koşular arasında değişir.
+Bu test throughput benchmark'ı veya dış servisler için exactly-once kanıtı değildir.
+Başarılı koşunun schema'sı temizlenir; başarısız koşunun schema adı inceleme için
+yazdırılır ve korunur. Yerel Docker/WSL için derlemede VCS damgası kapatılır.
+Kaydedilmiş sonuçlar `NOTES.md` içindedir.
 
 ## İlham ve farklar
 
@@ -180,5 +258,5 @@ Tasarım öncesi incelendi; kaynaklardan kod kopyalanmadı:
   küçük JSON argümanları ve idempotent handler gereksinimi. Conveyor Redis yerine
   uygulamanın Postgres transaction'ını kullanır.
 
-Benchmark, crash testi, workflow/cron, dashboard, metrikler ve CLI sonraki
+Benchmark, workflow/cron, dashboard, metrikler ve CLI sonraki
 aşamalardadır. Henüz ölçülmemiş throughput veya production güvenilirliği iddiası yoktur.

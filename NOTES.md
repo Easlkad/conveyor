@@ -2,7 +2,87 @@
 
 ## Durum — 2026-10-13
 
-**Aşama 1 (çekirdek kuyruk) tamamlandı.** Aşama 2 henüz başlamadı.
+**Aşama 1 ve Aşama 2 tamamlandı.** Sırada Aşama 3 (cron + workflow) var.
+
+### Aşama 2 — tamamlananlar ve kararlar
+
+- `migrations/002_durability.sql`: lease, unique constraint, scheduled/lease
+  index'leri ve transaction sonrası bildirim trigger'ı. 001 değiştirilmedi.
+- Claim lease alır; heartbeat yalnız halen geçerli lease'i yeniler. Sonuç yazımı
+  attempt + state + lease geçerliliğiyle korunur (`ErrLeaseLost`).
+- Rescuer, dolmuş lease'i retryable (hemen yeniden alınabilir) veya limitte
+  discarded yapar; hata geçmişini aynı statement içinde kaydeder. Birden fazla
+  instance SKIP LOCKED ile bakım yapabilir. Handler hataları mevcut backoff +
+  jitter politikasını kullanır.
+- Normal drain boyunca heartbeat sürer; timeout sonrası durur. Context'i
+  dinlemeyen eski handler yeni denemenin sonucunu değiştiremez, fakat dış yan
+  etki üretebilir. Idempotency gereksinimi sürer.
+- Dedicated LISTEN bağlantısı pool slotu tüketmez; reconnect sonrasında kuyruğu
+  uyandırır. Polling bağlantı kopukken de çalışır. Bildirim payload'ı boş;
+  aynı DB'deki farklı schema'lar birbirini gereksiz uyandırabilir, veri karışmaz.
+- EnqueueOptions.RunAt: gelecekteyse scheduled, bakım döngüsü available yapar.
+- EnqueueOptions.UniqueKey: kind + queue kapsamında kalıcı deduplication.
+  Aktif durumlara özgü partial index yerine tamamlanmış işin tekrar eklenmesini
+  de engelleyen unique constraint seçildi. Satır silinene kadar anahtar tutulur;
+  çatışma mevcut işi ve ilk seçeneklerini döndürür. EnqueueTx ile de çalışır.
+- Client.Cancel: terminal durumları korur, pending/running işi cancelled yapar;
+  çalışan handler sonraki heartbeat'te context iptalini görür.
+- `examples/crashtest/main.go`, `scripts/crashtest.sh`: gerçek OS worker
+  process'lerini Kill ile öldürüp tekrar başlatan izole-schema testi. COPY ile
+  yükleme, idempotent yan etki tablosu, attempt ledger'ı ve içerik doğrulaması.
+- `.gitattributes` shell scriptlerinin checkout sırasında LF kalmasını sağlar.
+
+### Aşama 2 — doğrulama kanıtı
+
+Agent 2026-10-13 tarihinde WSL Ubuntu + Docker üzerinden çalıştırdı:
+
+- `scripts/verify.sh`: `go vet ./...` ve
+  `go test -race -count=1 -v ./...` başarılı. 19 gerçek Postgres entegrasyon
+  testi + 4 unit test PASS, skip yok; `ok conveyor 4.279s`.
+- Örnek: job=13 completed/1, job=14 completed/2, job=15 discarded/3.
+- Testler lease rescue/limit, eşzamanlı rescuer, eski attempt heartbeat/sonuç
+  reddi, heartbeat yenileme, uzak client iptali, lease kaybında context iptali,
+  context dinlemeyen eski handler, unique enqueue yarışı/rollback, scheduled
+  işler, commit/rollback bildirimi, listener bağlantısını pg_terminate_backend
+  ile kesme, polling fallback ve yeniden bağlanmayı doğruluyor.
+
+Çökme testi komutu:
+
+```powershell
+wsl -d Ubuntu -- bash /mnt/d/Personal/conveyor/scripts/crashtest.sh -jobs 100000 -workers 4 -concurrency 16 -kills 20 -seed 42
+```
+
+Sonuç: **PASS jobs=100000 effects=100000 lost=0 retried_jobs=252
+repeated_effect_jobs=35 lease_expiries=252 duration=43.378s**.
+
+4 process x 16 handler; 20 rastgele kill/restart; lease=2 sn, heartbeat=400 ms,
+rescue=100 ms, max_attempts=1000. Yan etki commit'i sonrası queue sonucu öncesi
+5 ms kasıtlı crash penceresi. 252 iş yeniden denendi; 35 işin yan etkisi tekrar
+denense de job ID unique anahtarı ikinci kaydı engelledi. Bütün işlerin completed
+olması, bütün yan etkilerin varlığı ve argümanlarla eşleşmesi kontrol edildi.
+Başarılı koşunun schema'sı temizlendi. Bu bir throughput benchmark'ı veya dış
+servis exactly-once kanıtı değildir; seed process zamanlamasını sabitlemez.
+
+İlk harness denemesinde COPY listesinde queue eksikti; düzeltildi. Bu başarısız
+hazırlık koşusunun boş `conveyor_crash_1791907477426503163` schema'sı inceleme
+politikası gereği yerel DB'de korundu. Container Git ownership hatası için
+crash scriptinde yalnız `go build -buildvcs=false` kullanıldı.
+
+### Sonraki oturum
+
+1. Aşama 3: cron ifadeleri + advisory lock ile tek lider scheduling.
+2. Önce sıralı workflow, çıktı aktarımı ve saga telafisi; sonra DAG.
+3. Ödeme → stok → kargo ve hata telafisi örneği/testleri.
+4. Sonrasında metrik/dashboard/CLI, benchmark, CI ve Godoc örnekleri.
+
+Yeni önemli dosyalar: `durability.go`, `durability_test.go`,
+`migrations/002_durability.sql`, `examples/crashtest/main.go`,
+`scripts/crashtest.sh`. README API ve durum diyagramları güncellendi.
+
+Yükseltme: eski worker'ları durdurup Migrate çalıştırın; 002 eski running işlere
+dolmuş lease atar. Eski/yeni worker sürümleri birlikte çalıştırılmamalı.
+
+## Aşama 1 geçmiş kaydı
 
 ### Tamamlananlar
 
@@ -44,7 +124,7 @@ wsl -d Ubuntu -- bash /mnt/d/Personal/conveyor/scripts/verify.sh
 - `examples/basic/main.go`: başarı / retry / discard örneği.
 - `scripts/verify.sh`, `docker-compose.yaml`: gerçek Postgres ile doğrulama ortamı.
 
-### Sınırlar ve ortam
+### Aşama 1 sırasındaki sınırlar ve ortam
 
 - Lease/heartbeat/rescuer yok: crash sonrası running işler otomatik kurtarılmaz.
   Tam crash dayanıklılığı ve at-least-once teslim Aşama 2 ile tamamlanacak.
@@ -57,7 +137,7 @@ wsl -d Ubuntu -- bash /mnt/d/Personal/conveyor/scripts/verify.sh
 - Sandbox dışında git ownership uyarısı için yalnız komut bazında
   `git -c safe.directory=D:/Personal/conveyor ...` kullanıldı; global ayar değişmedi.
 
-### Sıradaki işler
+### Aşama 1 sonundaki plan (Aşama 2 maddeleri artık tamamlandı)
 
 1. Aşama 2: lease, heartbeat, rescuer ve eski denemenin sonuç yazmasını engelleme.
 2. LISTEN/NOTIFY + polling, unique jobs, run_at ile zamanlama, çalışan işin iptali.
