@@ -441,3 +441,53 @@ func TestPostgresWorkflowAdvancementRollback(t *testing.T) {
 		t.Fatalf("recovery enqueue: %d %v", count, err)
 	}
 }
+
+func TestPostgresPermanentErrorDiscardsAndCompensates(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	var workers Workers
+	var undone sync.WaitGroup
+	undone.Add(1)
+	if err := RegisterStep(&workers, func(_ context.Context, j *TypedJob[flowArgs]) (string, error) {
+		if j.Args.Step == "charge" {
+			return "", Permanent(errors.New("card declined"))
+		}
+		return "held", nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Register(&workers, func(context.Context, *TypedJob[undoArgs]) error { undone.Done(); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	c := testClient(t, pool, &workers, Config{RescueInterval: 10 * time.Millisecond})
+	single, err := c.Enqueue(ctx, flowArgs{"charge"}, EnqueueOptions{MaxAttempts: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := c.StartWorkflow(ctx, "declined", Sequence(
+		WorkflowStep{Name: "hold", Args: flowArgs{"hold"}, Compensation: undoArgs{"hold"}},
+		WorkflowStep{Name: "charge", Args: flowArgs{"charge"}, Options: EnqueueOptions{MaxAttempts: 25}},
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	startClient(t, c)
+	waitFor(t, func() bool { w, err := c.GetWorkflow(ctx, w.ID); return err == nil && w.State == WorkflowCompensated })
+	undone.Wait()
+	final, err := c.GetWorkflow(ctx, w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j := final.Steps[1].Job; j.State != StateDiscarded || j.Attempt != 1 {
+		t.Fatalf("permanent step ran %d times, ended %s", j.Attempt, j.State)
+	}
+	waitFor(t, func() bool { j, err := c.GetJob(ctx, single.ID); return err == nil && j.State == StateDiscarded })
+	j, err := c.GetJob(ctx, single.ID)
+	if err != nil || j.Attempt != 1 {
+		t.Fatalf("permanent job: %+v %v", j, err)
+	}
+	var message string
+	if err = pool.QueryRow(ctx, `SELECT error FROM conveyor_job_errors WHERE job_id=$1`, single.ID).Scan(&message); err != nil || message != "card declined" {
+		t.Fatalf("recorded error %q %v", message, err)
+	}
+}

@@ -1,5 +1,13 @@
 # Oturum notları
 
+## settle için ek — 2026-10-19
+
+- `Permanent(err)` / `IsPermanent`: handler hatası kalıcıysa iş deneme hakkı
+  beklenmeden discarded olur (metrikte de discarded), workflow telafiye geçer.
+  settle saga'sı kesin banka reddi için kullanır. Test:
+  `TestPermanent`, `TestPostgresPermanentErrorDiscardsAndCompensates`
+  (mutasyon: kontrol kaldırılınca adım 25 kez çalışıyor, test düşüyor).
+
 ## Durum — 2026-10-13
 
 **Aşama 1–5 tamamlandı.** Kütüphane, dashboard/CLI, ölçüm komutları ve CI

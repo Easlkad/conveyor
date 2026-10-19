@@ -120,8 +120,10 @@ Retry exponential backoff ve equal jitter kullanır: ilk hata 0.5–1 saniye,
 sonraki hata 1–2 saniye, en fazla 1 saat. Süreler Config ile ayarlanabilir.
 Başarısız her deneme `conveyor_job_errors` tablosunda zaman ve hata mesajıyla
 saklanır; worker panikleri de hata sayılır. Attempt, claim sırasında artar;
-limitte iş discarded olur. Sonuç kaydı başarısız olursa Run hata döndürür ve
-yeni iş almayı durdurur; ilgili iş running kalabilir.
+limitte iş discarded olur. Handler hatayı `conveyor.Permanent(err)` ile sararsa
+(ör. reddedilen bir ödeme: tekrar denemek sonucu değiştirmez) iş deneme hakkı
+beklenmeden discarded olur ve bağlı olduğu workflow telafiye geçer. Sonuç kaydı
+başarısız olursa Run hata döndürür ve yeni iş almayı durdurur; ilgili iş running kalabilir.
 
 Teslim modeli **at-least-once** olarak tasarlanmıştır; exactly-once yan etki
 garantisi yoktur. Dış servise istek başarılı olup tamamlanma kaydı yazılamadan
@@ -202,7 +204,7 @@ stateDiagram-v2
     retryable --> running: run_at geldi / attempt++
     running --> completed: başarı
     running --> retryable: hata / attempt < max_attempts
-    running --> discarded: hata / limit
+    running --> discarded: hata / limit ya da Permanent
     running --> retryable: lease doldu / deneme hakkı var
     running --> discarded: lease doldu / limit
     scheduled --> cancelled: Cancel

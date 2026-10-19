@@ -3,6 +3,7 @@ package conveyor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -86,5 +87,19 @@ func TestArgsValidation(t *testing.T) {
 	}
 	if _, err := marshalArgs(badArgs{Value: math.NaN()}); err == nil {
 		t.Fatal("NaN allowed")
+	}
+}
+
+func TestPermanent(t *testing.T) {
+	if Permanent(nil) != nil {
+		t.Fatal("Permanent(nil) must stay nil")
+	}
+	sentinel := errors.New("declined")
+	err := fmt.Errorf("charge: %w", Permanent(sentinel))
+	if !IsPermanent(err) || !errors.Is(err, sentinel) || err.Error() != "charge: declined" {
+		t.Fatalf("wrapped permanent error: %v", err)
+	}
+	if IsPermanent(sentinel) || IsPermanent(nil) {
+		t.Fatal("plain errors are retryable")
 	}
 }

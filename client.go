@@ -283,7 +283,7 @@ func (c *Client) loop(fetchCtx, workCtx context.Context, queue string) error {
 			outcome := "completed"
 			if err != nil {
 				outcome = "retryable"
-				if job.Attempt >= job.MaxAttempts {
+				if job.Attempt >= job.MaxAttempts || IsPermanent(err) {
 					outcome = "discarded"
 				}
 			}
@@ -315,7 +315,7 @@ func (c *Client) finish(ctx context.Context, job *Job, workErr error) error {
 	delay := time.Duration(0)
 	if workErr != nil {
 		state = StateRetryable
-		if job.Attempt >= job.MaxAttempts {
+		if job.Attempt >= job.MaxAttempts || IsPermanent(workErr) {
 			state = StateDiscarded
 		} else {
 			delay = backoff(job.Attempt, c.config.RetryBase, c.config.RetryMax)
@@ -338,6 +338,28 @@ func (c *Client) finish(ctx context.Context, job *Job, workErr error) error {
 		}
 	}
 	return tx.Commit(ctx)
+}
+
+type permanentError struct{ err error }
+
+func (e *permanentError) Error() string { return e.err.Error() }
+func (e *permanentError) Unwrap() error { return e.err }
+
+// Permanent marks a handler error as final: the job is discarded without
+// further attempts, whatever its MaxAttempts, and a workflow it belongs to
+// starts compensating. Use it for outcomes a retry cannot change, such as a
+// declined request; plain errors stay retryable.
+func Permanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &permanentError{err}
+}
+
+// IsPermanent reports whether err, or an error it wraps, came from Permanent.
+func IsPermanent(err error) bool {
+	var p *permanentError
+	return errors.As(err, &p)
 }
 
 // Equal jitter keeps delays within [exponential/2, exponential], capped at max.
