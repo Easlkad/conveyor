@@ -31,7 +31,7 @@ func TestCronParsing(t *testing.T) {
 	}
 }
 
-func TestPostgresPeriodicLeaderAndAtomicCatchup(t *testing.T) {
+func TestPostgresPeriodicLeaderAndMissedSlots(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
 	c := testClient(t, pool, nil, Config{})
@@ -69,7 +69,8 @@ func TestPostgresPeriodicLeaderAndAtomicCatchup(t *testing.T) {
 	if err != nil || leader {
 		t.Fatalf("two leaders: %v %v", leader, err)
 	}
-	// Exactly two past slots, with 30 minutes to spare before the next one.
+	// Two past slots, with 30 minutes to spare before the next one: missed
+	// slots are not replayed, the schedule fires once and moves past now.
 	var due time.Time
 	if err = pool.QueryRow(ctx, `SELECT clock_timestamp()-interval '90 minutes'`).Scan(&due); err != nil {
 		t.Fatal(err)
@@ -81,13 +82,17 @@ func TestPostgresPeriodicLeaderAndAtomicCatchup(t *testing.T) {
 		t.Fatal(err)
 	}
 	var jobs int
-	if err = pool.QueryRow(ctx, `SELECT count(*) FROM conveyor_jobs`).Scan(&jobs); err != nil || jobs != 2 {
-		t.Fatalf("catchup jobs=%d err=%v", jobs, err)
+	if err = pool.QueryRow(ctx, `SELECT count(*) FROM conveyor_jobs`).Scan(&jobs); err != nil || jobs != 1 {
+		t.Fatalf("missed slots jobs=%d err=%v", jobs, err)
+	}
+	var future bool
+	if err = pool.QueryRow(ctx, `SELECT next_run_at > clock_timestamp() FROM conveyor_periodic_jobs WHERE name='collect'`).Scan(&future); err != nil || !future {
+		t.Fatalf("cursor not past now: %v %v", future, err)
 	}
 	if err = c.periodicTick(ctx, first); err != nil {
 		t.Fatal(err)
 	}
-	if err = pool.QueryRow(ctx, `SELECT count(*) FROM conveyor_jobs`).Scan(&jobs); err != nil || jobs != 2 {
+	if err = pool.QueryRow(ctx, `SELECT count(*) FROM conveyor_jobs`).Scan(&jobs); err != nil || jobs != 1 {
 		t.Fatalf("duplicate slots: %d %v", jobs, err)
 	}
 	// Release is caused by session loss, not a manual lock handoff.
@@ -106,7 +111,7 @@ func TestPostgresPeriodicLeaderAndAtomicCatchup(t *testing.T) {
 	if err = c.periodicTick(ctx, second); err != nil {
 		t.Fatal(err)
 	}
-	if err = pool.QueryRow(ctx, `SELECT count(*) FROM conveyor_jobs`).Scan(&jobs); err != nil || jobs != 2 {
+	if err = pool.QueryRow(ctx, `SELECT count(*) FROM conveyor_jobs`).Scan(&jobs); err != nil || jobs != 1 {
 		t.Fatalf("handoff duplicate: %d %v", jobs, err)
 	}
 	// Force an enqueue failure and verify that cursor advancement rolls back.
@@ -123,8 +128,40 @@ func TestPostgresPeriodicLeaderAndAtomicCatchup(t *testing.T) {
 	if err = c.RemovePeriodic(ctx, "collect"); err != nil {
 		t.Fatal(err)
 	}
-	if err = pool.QueryRow(ctx, `SELECT count(*) FROM conveyor_jobs`).Scan(&jobs); err != nil || jobs != 2 {
+	if err = pool.QueryRow(ctx, `SELECT count(*) FROM conveyor_jobs`).Scan(&jobs); err != nil || jobs != 1 {
 		t.Fatalf("remove deleted jobs: %d %v", jobs, err)
+	}
+}
+
+// A once-a-minute schedule whose database was down for six weeks queues one
+// run, not the ~60,000 it missed, and its next run is in the future.
+func TestPostgresPeriodicLongOutage(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	c := testClient(t, pool, nil, Config{})
+	if err := c.UpsertPeriodic(ctx, PeriodicJob{Name: "cleanup", Spec: "@every 1m", Args: testArgs{}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE conveyor_periodic_jobs SET next_run_at=clock_timestamp()-interval '42 days'`); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := pgx.ConnectConfig(ctx, pool.Config().ConnConfig.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	for range 3 {
+		if err = c.periodicTick(ctx, conn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var jobs int
+	var future bool
+	if err = pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM conveyor_jobs), (SELECT next_run_at > clock_timestamp() FROM conveyor_periodic_jobs)`).Scan(&jobs, &future); err != nil {
+		t.Fatal(err)
+	}
+	if jobs != 1 || !future {
+		t.Fatalf("after outage: jobs=%d next in future=%v", jobs, future)
 	}
 }
 

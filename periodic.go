@@ -176,17 +176,20 @@ func (c *Client) periodicTick(ctx context.Context, conn *pgx.Conn) error {
 		if err != nil {
 			return err
 		}
-		for count := 0; count < 100 && !p.next.After(now); count++ {
-			key := fmt.Sprintf("conveyor:periodic:%s:%s", p.name, p.next.UTC().Format(time.RFC3339Nano))
-			if _, err = enqueue(ctx, tx, persistedArgs{p.kind, p.payload}, EnqueueOptions{Queue: p.queue, Priority: p.priority, MaxAttempts: p.attempts, UniqueKey: key}); err != nil {
-				return err
-			}
-			next := schedule.Next(p.next.UTC())
-			if next.IsZero() || !next.After(p.next) {
-				return errors.New("conveyor: cron stopped advancing")
-			}
-			p.next = next
+		// One run for the due slot, however many were missed: after an outage
+		// the schedule fires once and continues from now instead of replaying
+		// every missed occurrence (a day down would be 1440 runs of a
+		// once-a-minute job, queued ahead of real work). The key names the
+		// oldest due slot, so a rewound cursor cannot enqueue it twice.
+		key := fmt.Sprintf("conveyor:periodic:%s:%s", p.name, p.next.UTC().Format(time.RFC3339Nano))
+		if _, err = enqueue(ctx, tx, persistedArgs{p.kind, p.payload}, EnqueueOptions{Queue: p.queue, Priority: p.priority, MaxAttempts: p.attempts, UniqueKey: key}); err != nil {
+			return err
 		}
+		next := schedule.Next(now.UTC())
+		if next.IsZero() || !next.After(p.next) || !next.After(now) {
+			return errors.New("conveyor: cron stopped advancing")
+		}
+		p.next = next
 		if _, err = tx.Exec(ctx, `UPDATE conveyor_periodic_jobs SET next_run_at=$2 WHERE name=$1`, p.name, p.next); err != nil {
 			return err
 		}

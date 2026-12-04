@@ -256,9 +256,11 @@ Her occurrence işi ve sonraki zaman aynı transaction'da kaydedilir. Occurrence
 anahtarı schedule adı + UTC zamanı içerir; tekrar scheduling mevcut işi döndürür.
 `conveyor:periodic:` unique key prefix'i scheduler'a ayrılmıştır. Uygulama bu
 prefix ile iş eklememelidir. İlerlemenin commit'i sonrası restart aynı noktadan
-devam eder. Kesinti sırasında kaçan dönemler **catch-up** edilir: tick başına
-en fazla 32 tanım ve tanım başına 100 occurrence. Büyük kesintiler arka arkaya
-tick'lerde iş yükü oluşturabilir. Enqueued iş gecikebilir, önceki occurrence
+devam eder. Kesinti sırasında kaçan dönemler **tekrar oynatılmaz**: zamanı gelmiş
+her tanım için tek bir iş eklenir ve sonraki zaman DB saatinden sonraki ilk
+occurrence olur (tick başına en fazla 32 tanım). Bir gün kapalı kalan dakikalık
+bir iş 1440 değil tek bir çalışma üretir, gerçek işlerin önüne yığılmaz.
+Enqueued iş gecikebilir, önceki occurrence
 çalışırken sonraki başlayabilir; tam zamanında veya çakışmadan yürütme garantisi yoktur.
 
 Upsert aynı spec metni için next_run_at'ı korur; spec değişirse DB saatinden
@@ -368,7 +370,7 @@ alınması, queue limitleri, kilitli işi atlama, öncelik, retry zamanı ve hat
 geçmişi, discard, panic, bozuk payload, normal drain ve shutdown timeout;
 unique enqueue yarışı/rollback, lease kurtarma/limit/eski deneme koruması,
 heartbeat, instance'lar arası iptal, zamanlama ve commit sonrası bildirimle uyanma;
-cron catch-up/atomic cursor, lider bağlantısını keserek devralma, workflow
+cron kaçan dönemleri atlama/atomic cursor, lider bağlantısını keserek devralma, workflow
 transaction/çıktı aktarımı, paralel DAG join, ters saga sırası, telafi retry/hatası,
 paralel dalın geç başarısı, crash sonrası reconciliation ve bakım adaleti.
 
