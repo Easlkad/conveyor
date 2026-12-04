@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"conveyor"
+	"github.com/Easlkad/conveyor"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 

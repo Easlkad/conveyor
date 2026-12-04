@@ -1,4 +1,4 @@
-module conveyor
+module github.com/Easlkad/conveyor
 
 go 1.27.0
 
